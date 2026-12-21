@@ -1,0 +1,1837 @@
+//! The main window: tab strip, navigation bar, command bar and input handling around the hosted file views.
+use crate::gfx::*;
+use crate::menu::{self, Item, Menu};
+use crate::shell::*;
+use crate::tab::{Tab, cmd};
+use crate::theme::Theme;
+use crate::{context, dnd, search, session, uia};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+const TABS_H: f32 = 40.0;
+const NAV_H: f32 = 48.0;
+const CMD_Y: f32 = TABS_H + NAV_H;
+const TOP_H: f32 = 136.0;
+const CAPTION_W: f32 = 146.0;
+
+const WM_ADDRESS: u32 = WM_APP + 1;
+const WM_CHILDREN: u32 = WM_APP + 2;
+/// Posted by the accessibility tree to press element `wParam`.
+pub const WM_PRESS: u32 = WM_APP + 4;
+const WM_FOCUS_VIEW: u32 = WM_APP + 5;
+const WM_FOUND: u32 = WM_APP + 6;
+const T_STATUS: usize = 1;
+const T_SEARCH: usize = 2;
+const T_SAVE: usize = 3;
+const T_TREE: usize = 4;
+const EN_CHANGE_CODE: usize = 0x300;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Panes {
+    pub nav: bool,
+    pub details: bool,
+    pub preview: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Cmd {
+    Back,
+    Forward,
+    Up,
+    Refresh,
+    New,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Share,
+    Delete,
+    Sort,
+    View,
+    More,
+    Details,
+    Extract,
+    Wallpaper,
+    EmptyBin,
+    RestoreAll,
+}
+const CMDS: [Cmd; 19] = [
+    Cmd::Back, Cmd::Forward, Cmd::Up, Cmd::Refresh, Cmd::New, Cmd::Cut, Cmd::Copy, Cmd::Paste, Cmd::Rename, Cmd::Share, Cmd::Delete,
+    Cmd::Sort, Cmd::View, Cmd::More, Cmd::Details, Cmd::Extract, Cmd::Wallpaper, Cmd::EmptyBin, Cmd::RestoreAll,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hot {
+    Tab(u32),
+    Close(u32),
+    NewTab,
+    Cmd(Cmd),
+    Crumb(usize),
+    Arrow(usize),
+    Overflow,
+    Address,
+}
+impl Hot {
+    fn key(self) -> usize {
+        match self {
+            Hot::NewTab => 1,
+            Hot::Overflow => 2,
+            Hot::Address => 3,
+            Hot::Cmd(c) => 100 + c as usize,
+            Hot::Crumb(i) => 1000 + i,
+            Hot::Arrow(i) => 2000 + i,
+            Hot::Tab(i) => 10_000 + i as usize * 2,
+            Hot::Close(i) => 10_001 + i as usize * 2,
+        }
+    }
+    fn from_key(k: usize) -> Option<Hot> {
+        Some(match k {
+            1 => Hot::NewTab,
+            2 => Hot::Overflow,
+            3 => Hot::Address,
+            100..1000 => Hot::Cmd(*CMDS.get(k - 100)?),
+            1000..2000 => Hot::Crumb(k - 1000),
+            2000..3000 => Hot::Arrow(k - 2000),
+            k if k >= 10_000 && k % 2 == 0 => Hot::Tab((k as u32 - 10_000) / 2),
+            k if k >= 10_000 => Hot::Close((k as u32 - 10_000) / 2),
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Spot {
+    r: R,
+    id: Hot,
+    name: String,
+    enabled: bool,
+}
+
+struct Crumb {
+    title: String,
+    pidl: Pidl,
+}
+
+#[derive(Default, Clone)]
+struct Status {
+    items: i32,
+    selected: i32,
+    can_edit: bool,
+    can_paste: bool,
+    zip: bool,
+    image: bool,
+    bin: bool,
+}
+
+pub struct App {
+    hwnd: Cell<HWND>,
+    pub gfx: Rc<Gfx>,
+    pub theme: Cell<Theme>,
+    tabs: RefCell<Vec<Rc<Tab>>>,
+    active: Cell<u32>,
+    next: Cell<u32>,
+    pub panes: Cell<Panes>,
+    spots: RefCell<Vec<Spot>>,
+    crumbs: RefCell<Vec<Crumb>>,
+    hot: Cell<Option<Hot>>,
+    pressed: Cell<Option<Hot>>,
+    press_at: Cell<(f32, f32)>,
+    drag_tab: Cell<bool>,
+    addr: Cell<HWND>,
+    search: Cell<HWND>,
+    tip: Cell<HWND>,
+    font: Cell<HFONT>,
+    field_brush: Cell<HBRUSH>,
+    editing: Cell<bool>,
+    muting: Cell<bool>,
+    status: RefCell<Status>,
+    saved_placement: Cell<Option<(WINDOWPLACEMENT, i32)>>,
+    pub bypass_menu: Cell<bool>,
+    /// The navigation pane may still highlight the previous folder.
+    tree_stale: Cell<bool>,
+    closing: Cell<bool>,
+}
+
+thread_local! {
+    static APP: Cell<Option<&'static App>> = const { Cell::new(None) };
+}
+fn app() -> Option<&'static App> {
+    APP.get()
+}
+
+struct Address {
+    text: String,
+    dir: Option<String>,
+    found: Option<(Pidl, bool)>,
+}
+struct Found {
+    tab: u32,
+    base: Pidl,
+    query: String,
+    results: Option<Pidl>,
+}
+struct Children {
+    spot: Hot,
+    list: Vec<(String, Pidl, Option<Image>)>,
+}
+
+impl App {
+    /// Builds the window. It lives for the whole process, hence `'static`.
+    pub fn start(places: Vec<Pidl>, active: usize, state: &session::State) -> Result<&'static App> {
+        let theme = Theme::current();
+        theme.apply_process();
+        let a: &'static App = Box::leak(Box::new(App {
+            hwnd: Cell::default(),
+            gfx: Rc::new(Gfx::new()?),
+            theme: Cell::new(theme),
+            tabs: Default::default(),
+            active: Cell::new(0),
+            next: Cell::new(1),
+            panes: Cell::new(state.panes),
+            spots: Default::default(),
+            crumbs: Default::default(),
+            hot: Cell::new(None),
+            pressed: Cell::new(None),
+            press_at: Cell::new((0.0, 0.0)),
+            drag_tab: Cell::new(false),
+            addr: Cell::default(),
+            search: Cell::default(),
+            tip: Cell::default(),
+            font: Cell::default(),
+            field_brush: Cell::default(),
+            editing: Cell::new(false),
+            muting: Cell::new(false),
+            status: Default::default(),
+            saved_placement: Cell::new(None),
+            bypass_menu: Cell::new(false),
+            tree_stale: Cell::new(false),
+            closing: Cell::new(false),
+        }));
+        APP.set(Some(a));
+        for p in places {
+            let id = a.next.replace(a.next.get() + 1);
+            a.tabs.borrow_mut().push(Rc::new(Tab::new(id, p)));
+        }
+        let first = a.tabs.borrow().get(active).or(a.tabs.borrow().first()).map(|t| t.id).unwrap_or(0);
+        a.active.set(first);
+        unsafe {
+            let inst = GetModuleHandleW(None)?;
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(wndproc),
+                hInstance: inst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                hIcon: app_icon(),
+                lpszClassName: w!("OxideWindow"),
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+            let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+            CreateWindowExW(Default::default(), w!("OxideWindow"), w!("Oxide"), style, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 760, None, None, Some(inst.into()), None)?;
+            a.create_controls()?;
+            theme.apply_window(a.hwnd());
+            a.frame();
+            let mut show = SW_SHOWNORMAL;
+            let s = a.scale();
+            let _ = SetWindowPos(a.hwnd(), None, 0, 0, (1200.0 * s) as i32, (760.0 * s) as i32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            if let Some(r) = state.rect
+                && !MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid()
+            {
+                let _ = SetWindowPos(a.hwnd(), None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                if state.maximized {
+                    show = SW_SHOWMAXIMIZED;
+                }
+            }
+            let _ = ShowWindow(a.hwnd(), show);
+            let _ = UpdateWindow(a.hwnd());
+        }
+        a.activate(first);
+        let target: windows::Win32::System::Ole::IDropTarget = dnd::Target::new(a).into();
+        unsafe {
+            let _ = windows::Win32::System::Ole::RegisterDragDrop(a.hwnd(), &target);
+        }
+        Ok(a)
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd.get()
+    }
+    fn scale(&self) -> f32 {
+        unsafe { GetDpiForWindow(self.hwnd()).max(96) as f32 / 96.0 }
+    }
+    /// Client size in DIPs.
+    fn size(&self) -> (f32, f32) {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd(), &mut r);
+        }
+        let s = self.scale();
+        (r.right as f32 / s, r.bottom as f32 / s)
+    }
+
+    fn create_controls(&self) -> Result<()> {
+        unsafe {
+            let inst = Some(GetModuleHandleW(None)?.into());
+            let style = WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+            let h = Some(self.hwnd());
+            let edit = |id: isize, style| CreateWindowExW(Default::default(), w!("EDIT"), None, style, 0, 0, 10, 10, h, Some(HMENU(id as _)), inst, None);
+            self.addr.set(edit(1, style)?);
+            self.search.set(edit(2, style | WS_VISIBLE)?);
+            let _ = SHAutoComplete(self.addr.get(), SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON);
+            let tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, None, WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX), 0, 0, 0, 0, h, None, inst, None)?;
+            self.tip.set(tip);
+            let ti = self.tool(w!(""));
+            SendMessageW(tip, TTM_ADDTOOLW, None, Some(LPARAM(&ti as *const _ as isize)));
+        }
+        self.control_theme();
+        self.control_font();
+        Ok(())
+    }
+    fn tool(&self, text: PCWSTR) -> TTTOOLINFOW {
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd(), &mut rect);
+        }
+        TTTOOLINFOW {
+            cbSize: size_of::<TTTOOLINFOW>() as u32,
+            uFlags: TTF_SUBCLASS,
+            hwnd: self.hwnd(),
+            uId: 1,
+            rect,
+            lpszText: PWSTR(text.0 as _),
+            ..Default::default()
+        }
+    }
+    fn set_tip(&self, text: &str) {
+        let h = HSTRING::from(text);
+        let ti = self.tool(PCWSTR(h.as_ptr()));
+        let t = self.tip.get();
+        unsafe {
+            SendMessageW(t, TTM_POP, None, None);
+            SendMessageW(t, TTM_NEWTOOLRECTW, None, Some(LPARAM(&ti as *const _ as isize)));
+            SendMessageW(t, TTM_UPDATETIPTEXTW, None, Some(LPARAM(&ti as *const _ as isize)));
+        }
+    }
+    fn control_theme(&self) {
+        let t = self.theme.get();
+        unsafe {
+            let old = self.field_brush.replace(CreateSolidBrush(t.field.colorref()));
+            let _ = DeleteObject(old.into());
+        }
+        for h in [self.addr.get(), self.search.get(), self.tip.get()] {
+            t.apply_control(h);
+        }
+    }
+    fn control_font(&self) {
+        let px = -(12.5 * self.scale()).round() as i32;
+        unsafe {
+            let f = CreateFontW(px, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Text"));
+            for h in [self.addr.get(), self.search.get()] {
+                SendMessageW(h, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
+            }
+            let _ = DeleteObject(self.font.replace(f).into());
+        }
+    }
+
+    /// Glass (Mica) only behind the tab strip; everything below is opaque.
+    fn frame(&self) {
+        let m = MARGINS { cyTopHeight: (TABS_H * self.scale()).round() as i32, ..Default::default() };
+        let mica = DWMSBT_TABBEDWINDOW;
+        unsafe {
+            let _ = DwmExtendFrameIntoClientArea(self.hwnd(), &m);
+            let _ = DwmSetWindowAttribute(self.hwnd(), DWMWA_SYSTEMBACKDROP_TYPE, &mica as *const _ as _, 4);
+        }
+    }
+
+    // ----- tabs -----
+
+    pub fn tab(&self, id: u32) -> Option<Rc<Tab>> {
+        self.tabs.borrow().iter().find(|t| t.id == id).cloned()
+    }
+    pub fn current(&self) -> Option<Rc<Tab>> {
+        self.tab(self.active.get())
+    }
+    fn body(&self) -> RECT {
+        let (w, h) = self.size();
+        let full = self.saved_placement.get().is_some();
+        let top = if full { 0.0 } else { TOP_H };
+        R::new(0.0, top, w, (h - top).max(1.0)).px(self.scale())
+    }
+    pub fn activate(&'static self, id: u32) {
+        let Some(t) = self.tab(id) else { return };
+        let old = self.current();
+        self.end_edit();
+        self.active.set(id);
+        t.set_rect(self.body());
+        if let Err(e) = t.ensure(self, self.body()) {
+            session::log(&format!("could not open {}: {e}", t.title.borrow()));
+            self.navigation_failed(id);
+        }
+        t.show(true);
+        if let Some(o) = old
+            && o.id != id
+        {
+            o.show(false);
+        }
+        self.focus_soon();
+        self.place_changed();
+    }
+    pub fn open_tab(&'static self, p: Pidl, front: bool) {
+        let id = self.next.replace(self.next.get() + 1);
+        let at = self.tabs.borrow().iter().position(|t| t.id == self.active.get()).map_or(0, |i| i + 1);
+        self.tabs.borrow_mut().insert(at, Rc::new(Tab::new(id, p)));
+        if front {
+            self.activate(id);
+        }
+        self.save_soon();
+        self.repaint();
+    }
+    pub fn close_tab(&'static self, id: u32) {
+        if self.tabs.borrow().len() <= 1 {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        let Some(i) = self.tabs.borrow().iter().position(|t| t.id == id) else { return };
+        if self.active.get() == id {
+            let n = {
+                let t = self.tabs.borrow();
+                t.get(i + 1).or_else(|| t.get(i.wrapping_sub(1))).map(|t| t.id)
+            };
+            if let Some(n) = n {
+                self.activate(n);
+            }
+        }
+        let t = self.tabs.borrow_mut().remove(i);
+        session::remember_closed(&t.place.borrow().parsing());
+        t.destroy();
+        self.save_soon();
+        self.repaint();
+    }
+    fn cycle(&'static self, d: isize) {
+        let id = {
+            let t = self.tabs.borrow();
+            let i = t.iter().position(|t| t.id == self.active.get()).unwrap_or(0) as isize;
+            t[(i + d).rem_euclid(t.len() as isize) as usize].id
+        };
+        self.activate(id);
+    }
+
+    // ----- events from the hosted view -----
+
+    pub fn view_created(&'static self, id: u32, view: HWND) {
+        if let Some(t) = self.tab(id) {
+            t.view.set(view);
+        }
+        crate::tab::view_theme(&self.theme.get(), view);
+        unsafe {
+            let _ = SetWindowSubclass(view, Some(view_proc), 1, id as usize);
+        }
+    }
+    pub fn navigated(&'static self, id: u32, p: Pidl) {
+        let Some(t) = self.tab(id) else { return };
+        let is_search = t.results.borrow().as_ref().is_some_and(|r| r.same(&p));
+        if !is_search {
+            *t.search.borrow_mut() = None;
+        }
+        *t.title.borrow_mut() = match &*t.search.borrow() {
+            Some((from, _)) => format!("Search Results in {}", from.title()),
+            None => p.title(),
+        };
+        *t.icon.borrow_mut() = p.small_icon().map(Rc::new);
+        t.history.borrow_mut().arrive(p.clone(), |a, b| a.same(b));
+        *t.place.borrow_mut() = p;
+        if id == self.active.get() {
+            self.tree_stale.set(true);
+            // A new navigation pane fills itself a little later.
+            unsafe {
+                SetTimer(Some(self.hwnd()), T_TREE, 700, None);
+            }
+            self.place_changed();
+            if unsafe { GetFocus() } == self.hwnd() {
+                self.focus_soon();
+            }
+        }
+        self.save_soon();
+        self.repaint();
+    }
+    pub fn navigation_failed(&'static self, id: u32) {
+        if let Some(t) = self.tab(id) {
+            t.history.borrow_mut().cancel();
+            // A tab that has nothing to show yet falls back to a safe place.
+            if t.history.borrow().list.is_empty()
+                && t.browser().is_some()
+                && let Ok(p) = Pidl::parse(THIS_PC)
+                && !p.same(&t.place.borrow())
+            {
+                *t.place.borrow_mut() = p.clone();
+                let _ = t.browse(&p);
+            }
+        }
+        self.repaint();
+    }
+    pub fn selection_changed(&self, id: u32) {
+        if id == self.active.get() {
+            self.status_soon();
+        }
+    }
+    /// Gives the file view the focus once the current message is done. Doing
+    /// it directly can reach a view that is just being destroyed: Windows moves
+    /// the focus here in the middle of a navigation, and that crashes the view.
+    pub fn focus_soon(&self) {
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd()), WM_FOCUS_VIEW, WPARAM(0), LPARAM(0));
+        }
+    }
+    fn status_soon(&self) {
+        unsafe {
+            SetTimer(Some(self.hwnd()), T_STATUS, 40, None);
+        }
+    }
+    fn save_soon(&self) {
+        unsafe {
+            SetTimer(Some(self.hwnd()), T_SAVE, 1500, None);
+        }
+    }
+
+    /// Refreshes everything that depends on which folder is shown.
+    fn place_changed(&'static self) {
+        let Some(t) = self.current() else { return };
+        let mut crumbs = vec![];
+        let mut c = Some(match &*t.search.borrow() {
+            Some((from, _)) => from.clone(),
+            None => t.place.borrow().clone(),
+        });
+        while let Some(p) = c {
+            c = p.parent();
+            // The desktop is the root of everything; Explorer leaves it out.
+            if c.is_some() || crumbs.is_empty() {
+                crumbs.push(Crumb { title: p.title(), pidl: p });
+            }
+        }
+        crumbs.reverse();
+        *self.crumbs.borrow_mut() = crumbs;
+        let title = t.title.borrow().clone();
+        let base = match &*t.search.borrow() {
+            Some((p, _)) => p.title(),
+            None => title.clone(),
+        };
+        let query = t.search.borrow().as_ref().map(|s| s.1.clone()).unwrap_or_default();
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd(), &HSTRING::from(format!("{title} - Oxide")));
+            let cue = HSTRING::from(format!("Search {base}"));
+            SendMessageW(self.search.get(), EM_SETCUEBANNER, Some(WPARAM(0)), Some(LPARAM(cue.as_ptr() as isize)));
+        }
+        if text_of(self.search.get()) != query {
+            self.muting.set(true);
+            unsafe {
+                let _ = SetWindowTextW(self.search.get(), &HSTRING::from(query));
+            }
+            self.muting.set(false);
+        }
+        self.status_soon();
+        self.layout();
+    }
+
+    fn update_status(&self) {
+        let Some(t) = self.current() else { return };
+        let (items, selected) = t.counts();
+        if self.tree_stale.replace(false) {
+            t.sync_tree();
+        }
+        let sel = t.selected(200);
+        let first = sel.first().and_then(Pidl::of);
+        let name = first.as_ref().map(|p| p.parsing().to_ascii_lowercase()).unwrap_or_default();
+        let attrs = context::attributes(&sel);
+        let place = t.place.borrow().parsing();
+        *self.status.borrow_mut() = Status {
+            items,
+            selected,
+            can_edit: attrs.can_move,
+            can_paste: can_paste(),
+            zip: selected == 1 && name.ends_with(".zip"),
+            image: selected == 1 && context::is_image(&name),
+            bin: place.eq_ignore_ascii_case(RECYCLE_BIN),
+        };
+        self.repaint();
+    }
+
+    // ----- navigation -----
+
+    pub fn go(&'static self, p: &Pidl) {
+        if let Some(t) = self.current() {
+            self.end_edit();
+            if t.browse(p).is_err() {
+                self.navigation_failed(t.id);
+            }
+            self.focus_soon();
+        }
+    }
+    fn travel(&'static self, d: isize) {
+        let Some(t) = self.current() else { return };
+        let to = t.history.borrow().at.checked_add_signed(d);
+        self.travel_to(&t, to);
+    }
+    fn travel_to(&'static self, t: &Rc<Tab>, i: Option<usize>) {
+        let p = i.and_then(|i| t.history.borrow_mut().go(i).cloned());
+        if let Some(p) = p
+            && t.browse(&p).is_err()
+        {
+            t.history.borrow_mut().cancel();
+        }
+    }
+    fn up(&'static self) {
+        let Some(t) = self.current() else { return };
+        let from = t.search.borrow().as_ref().map(|s| s.0.clone());
+        let p = from.or_else(|| t.place.borrow().parent());
+        if let Some(p) = p {
+            self.go(&p);
+        }
+    }
+    /// Resolves typed text on a worker thread, then navigates or runs it.
+    fn submit_address(&'static self) {
+        let text = clean_address(&text_of(self.addr.get()));
+        self.end_edit();
+        if text.is_empty() {
+            return;
+        }
+        let dir = self.current().and_then(|t| t.place.borrow().path());
+        background(self.hwnd(), WM_ADDRESS, move || {
+            let rel = dir.as_ref().map(|d| std::path::Path::new(d).join(&text)).filter(|p| p.exists());
+            // `absolute` also resolves "..".
+            let rel = rel.and_then(|p| std::path::absolute(p).ok()).and_then(|p| Pidl::parse(&p.to_string_lossy()).ok());
+            let p = rel.or_else(|| Pidl::parse(&text).ok()).or_else(|| Pidl::named(&text));
+            let found = p.map(|p| {
+                let folder = p.item().is_ok_and(|i| context::is_folder(&i));
+                (p, folder)
+            });
+            Address { text, dir, found }
+        });
+    }
+    fn address_ready(&'static self, a: Address) {
+        match a.found {
+            Some((p, true)) => self.go(&p),
+            Some((p, false)) => context::open_file(self.hwnd(), &p),
+            None => {
+                // Explorer also accepts programs and URLs, such as "cmd".
+                let (file, args) = a.text.split_once(' ').unwrap_or((&a.text, ""));
+                if !context::run(self.hwnd(), file, args, a.dir.as_deref()) {
+                    let m = HSTRING::from(format!("Oxide can't find '{}'. Check the spelling and try again.", a.text));
+                    unsafe {
+                        MessageBoxW(Some(self.hwnd()), &m, w!("Oxide"), MB_OK | MB_ICONERROR);
+                    }
+                }
+            }
+        }
+    }
+    fn begin_edit(&self) {
+        let Some(t) = self.current() else { return };
+        let p = match &*t.search.borrow() {
+            Some((f, _)) => f.clone(),
+            None => t.place.borrow().clone(),
+        };
+        let text = p.path().unwrap_or_else(|| p.title());
+        self.editing.set(true);
+        unsafe {
+            let _ = SetWindowTextW(self.addr.get(), &HSTRING::from(text));
+        }
+        self.layout();
+        unsafe {
+            let _ = ShowWindow(self.addr.get(), SW_SHOW);
+            let _ = SetFocus(Some(self.addr.get()));
+            SendMessageW(self.addr.get(), EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+    fn end_edit(&self) {
+        if self.editing.replace(false) {
+            unsafe {
+                let had = GetFocus() == self.addr.get();
+                let _ = ShowWindow(self.addr.get(), SW_HIDE);
+                if had {
+                    self.focus_soon();
+                }
+            }
+            self.repaint();
+        }
+    }
+    fn run_search(&'static self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd()), T_SEARCH);
+        }
+        let Some(t) = self.current() else { return };
+        let q = text_of(self.search.get()).trim().to_string();
+        let old = t.search.borrow().clone();
+        let base = old.as_ref().map(|s| s.0.clone()).unwrap_or_else(|| t.place.borrow().clone());
+        if q.is_empty() {
+            if old.is_some() {
+                let _ = t.browse(&base);
+            }
+            return;
+        }
+        if old.is_some_and(|o| o.1 == q) {
+            return;
+        }
+        let id = t.id;
+        background(self.hwnd(), WM_FOUND, move || {
+            let results = search::results(&q, &base).ok();
+            Found { tab: id, base, query: q, results }
+        });
+    }
+    fn found(&'static self, f: Found) {
+        // Typing may have gone on, or the tab may have moved elsewhere.
+        let Some(t) = self.tab(f.tab) else { return };
+        let here = t.search.borrow().as_ref().map(|s| s.0.clone()).unwrap_or_else(|| t.place.borrow().clone());
+        let current = self.active.get() == f.tab && text_of(self.search.get()).trim() == f.query && here.same(&f.base);
+        let Some(p) = f.results.filter(|_| current) else { return };
+        let prev = t.search.replace(Some((f.base, f.query)));
+        t.results.replace(Some(p.clone()));
+        if t.browse(&p).is_err() {
+            *t.search.borrow_mut() = prev;
+        }
+    }
+
+    // ----- commands -----
+
+    pub fn press(&'static self, h: Hot) {
+        match h {
+            Hot::Tab(id) => {
+                if id != self.active.get() {
+                    self.activate(id)
+                }
+            }
+            Hot::Close(id) => self.close_tab(id),
+            Hot::NewTab => self.new_tab(),
+            Hot::Address => self.begin_edit(),
+            Hot::Crumb(i) => {
+                let p = self.crumbs.borrow().get(i).map(|c| c.pidl.clone());
+                if let Some(p) = p {
+                    self.go(&p);
+                }
+            }
+            Hot::Arrow(i) => {
+                let p = self.crumbs.borrow().get(i).map(|c| c.pidl.clone());
+                if let Some(p) = p {
+                    background(self.hwnd(), WM_CHILDREN, move || Children { spot: h, list: context::subfolders(&p) });
+                }
+            }
+            Hot::Overflow => {
+                let shown = self.first_crumb();
+                let items = self.crumbs.borrow()[..shown].iter().rev().map(|c| self.place_item(&c.title, c.pidl.clone())).collect();
+                self.dropdown(h, items);
+            }
+            Hot::Cmd(c) => self.command(c),
+        }
+    }
+    fn new_tab(&'static self) {
+        if let Ok(p) = session::home() {
+            self.open_tab(p, true);
+        }
+    }
+    fn place_item(&'static self, title: &str, p: Pidl) -> Item {
+        let icon = p.small_icon().map_or(menu::Icon::None, |i| menu::Icon::Image(Rc::new(i)));
+        Item { icon, ..Item::new(title.replace('&', "&&"), '\0', move || self.go(&p)) }
+    }
+    /// Opens a menu under the element that was pressed.
+    fn dropdown(&'static self, at: Hot, items: Vec<Item>) {
+        let r = self.spots.borrow().iter().find(|s| s.id == at).map(|s| s.r);
+        let Some(r) = r else { return };
+        let rc = r.px(self.scale());
+        let mut pts = [POINT { x: rc.left, y: rc.top }, POINT { x: rc.right, y: rc.bottom }];
+        unsafe {
+            MapWindowPoints(Some(self.hwnd()), None, &mut pts);
+        }
+        let under = Some(RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y });
+        let kb = unsafe { GetKeyState(VK_RETURN.0 as i32) } < 0;
+        menu::show(&self.gfx, self.theme.get(), self.hwnd(), Menu { items, under, ..Default::default() }, pts[0], kb);
+        self.hot.set(None);
+        self.repaint();
+    }
+
+    pub fn command(&'static self, c: Cmd) {
+        let Some(t) = self.current() else { return };
+        match c {
+            Cmd::Back => self.travel(-1),
+            Cmd::Forward => self.travel(1),
+            Cmd::Up => self.up(),
+            Cmd::Refresh => t.view_command(cmd::REFRESH),
+            Cmd::New => self.dropdown(Hot::Cmd(c), context::new_items(self, &t)),
+            Cmd::Cut => t.view_command(cmd::CUT),
+            Cmd::Copy => t.view_command(cmd::COPY),
+            Cmd::Paste => t.view_command(cmd::PASTE),
+            Cmd::Rename => self.rename(),
+            Cmd::Share => context::share(self, &t),
+            Cmd::Delete => t.view_command(cmd::DELETE),
+            Cmd::Sort => {
+                let mut items = context::sort_items(&t);
+                let tab = t.clone();
+                items.push(Item::sep());
+                items.push(Item::submenu("Group by", '\0', move || context::group_items(&tab)).radio(false));
+                self.dropdown(Hot::Cmd(c), items);
+            }
+            Cmd::View => {
+                let mut items = context::view_items(self, &t);
+                let p = self.panes.get();
+                items.push(Item::sep());
+                items.push(Item::new("Details pane", '\u{E8A0}', move || self.toggle_details()).radio(p.details));
+                items.push(Item::new("Preview pane", '\u{E8FF}', move || self.toggle_preview()).radio(p.preview));
+                items.push(Item::sep());
+                items.push(Item::submenu("Show", '\0', move || context::show_items(self)).radio(false));
+                self.dropdown(Hot::Cmd(c), items);
+            }
+            Cmd::More => self.dropdown(Hot::Cmd(c), self.more_items(&t)),
+            Cmd::Details => self.toggle_details(),
+            Cmd::Extract => context::report(self, t.verb("extract")),
+            Cmd::Wallpaper => context::report(self, t.verb("setdesktopwallpaper")),
+            Cmd::EmptyBin => context::empty_bin(self),
+            Cmd::RestoreAll => {
+                t.view_command(cmd::SELECT_ALL);
+                context::report(self, t.verb("undelete"));
+            }
+        }
+        self.status_soon();
+    }
+    pub fn set_view(&self, mode: FOLDERVIEWMODE, size: i32) {
+        if let Some(v) = self.current().and_then(|t| t.folder_view()) {
+            unsafe {
+                let _ = v.SetViewModeAndIconSize(mode, size);
+            }
+        }
+        self.status_soon();
+    }
+    pub fn rename(&self) {
+        if let Some(v) = self.current().and_then(|t| t.folder_view()) {
+            unsafe {
+                let _ = v.DoRename();
+            }
+        }
+    }
+    pub fn toggle_details(&'static self) {
+        let p = self.panes.get();
+        self.set_panes(Panes { details: !p.details, preview: false, ..p });
+    }
+    pub fn toggle_preview(&'static self) {
+        let p = self.panes.get();
+        self.set_panes(Panes { preview: !p.preview, details: false, ..p });
+    }
+    /// The hosted frame reads pane visibility only when it is created.
+    pub fn set_panes(&'static self, p: Panes) {
+        self.panes.set(p);
+        for t in self.tabs.borrow().clone() {
+            t.destroy();
+        }
+        self.activate(self.active.get());
+        self.save_soon();
+    }
+    fn more_items(&'static self, t: &Rc<Tab>) -> Vec<Item> {
+        let place = t.place.borrow().parsing();
+        let view = |id: usize| {
+            let t = t.clone();
+            move || t.view_command(id)
+        };
+        let mut v = vec![];
+        if t.place.borrow().path().is_some() {
+            let p = t.place.borrow().clone();
+            v.push(Item::new("Pin to Quick access", '\u{E718}', move || context::report(self, context::verb_on(self.hwnd(), &p, "pintohome"))));
+            v.push(Item::sep());
+        }
+        v.push(Item::new("Select all", '\u{E8B3}', view(cmd::SELECT_ALL)).accel("Ctrl+A"));
+        let tab = t.clone();
+        v.push(Item::new("Select none", '\u{E8E6}', move || context::select_none(&tab)));
+        v.push(Item::new("Invert selection", '\u{E8A9}', view(cmd::INVERT)));
+        v.push(Item::sep());
+        if place.to_ascii_uppercase().contains("20D04FE0") {
+            v.push(Item::new("Map network drive", '\u{E8CE}', move || context::network_drive(self.hwnd(), true)));
+            v.push(Item::new("Disconnect network drive", '\u{E8CD}', move || context::network_drive(self.hwnd(), false)));
+            v.push(Item::sep());
+        }
+        let tab = t.clone();
+        v.push(Item::new("Properties", '\u{E90F}', move || context::properties(self, &tab)).accel("Alt+Enter"));
+        v.push(Item::new("Options", '\u{E713}', move || {
+            context::run(self.hwnd(), "rundll32.exe", "shell32.dll,Options_RunDLL 0", None);
+        }));
+        v
+    }
+
+    fn full_screen(&self) {
+        unsafe {
+            let h = self.hwnd();
+            if let Some((p, style)) = self.saved_placement.take() {
+                SetWindowLongW(h, GWL_STYLE, style);
+                let _ = SetWindowPlacement(h, &p);
+                let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                let _ = ShowWindow(self.search.get(), SW_SHOW);
+            } else {
+                self.end_edit();
+                let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                let _ = GetWindowPlacement(h, &mut p);
+                let style = GetWindowLongW(h, GWL_STYLE);
+                self.saved_placement.set(Some((p, style)));
+                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi);
+                let r = mi.rcMonitor;
+                let _ = ShowWindow(self.search.get(), SW_HIDE);
+                SetWindowLongW(h, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as i32));
+                let _ = SetWindowPos(h, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+            }
+        }
+        self.layout();
+    }
+
+    // ----- layout and painting -----
+
+    fn repaint(&self) {
+        self.rebuild();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd()), None, false);
+        }
+    }
+    fn layout(&self) {
+        let (w, _) = self.size();
+        let s = self.scale();
+        let search = search_rect(w);
+        let addr = addr_rect(w);
+        let place = |h: HWND, r: R| {
+            let r = r.px(s);
+            unsafe {
+                let _ = MoveWindow(h, r.left, r.top, r.right - r.left, r.bottom - r.top, true);
+            }
+        };
+        place(self.search.get(), R::new(search.x + 12.0, search.y + 7.0, search.w - 46.0, 18.0));
+        place(self.addr.get(), R::new(addr.x + 12.0, addr.y + 7.0, addr.w - 24.0, 18.0));
+        if let Some(t) = self.current() {
+            t.set_rect(self.body());
+        }
+        self.repaint();
+    }
+
+    /// Crumbs before this index are behind the "..." button.
+    fn first_crumb(&self) -> usize {
+        self.spots.borrow().iter().find_map(|s| if let Hot::Crumb(i) = s.id { Some(i) } else { None }).unwrap_or(0)
+    }
+
+    /// Recomputes every clickable area. Painting and hit testing share it.
+    fn rebuild(&self) {
+        let (w, _) = self.size();
+        let mut v: Vec<Spot> = vec![];
+        let mut add = |r: R, id: Hot, name: &str, enabled: bool| v.push(Spot { r, id, name: name.to_string(), enabled });
+        let tabs = self.tabs.borrow();
+        let tw = ((w - CAPTION_W - 60.0) / tabs.len().max(1) as f32).clamp(40.0, 248.0);
+        let mut x = 4.0;
+        for t in tabs.iter() {
+            add(R::new(x, 8.0, tw, 32.0), Hot::Tab(t.id), &t.title.borrow(), true);
+            if tw >= 90.0 || t.id == self.active.get() {
+                add(R::new(x + tw - 36.0, 12.0, 30.0, 24.0), Hot::Close(t.id), "Close tab (Ctrl+W)", true);
+            }
+            x += tw;
+        }
+        add(R::new(x + 4.0, 12.0, 32.0, 24.0), Hot::NewTab, "Add new tab (Ctrl+T)", true);
+        let Some(t) = self.current() else { return };
+        let (back, fwd) = {
+            let h = t.history.borrow();
+            (h.can_back(), h.can_forward())
+        };
+        let up = t.search.borrow().is_some() || !t.place.borrow().is_root();
+        let y = TABS_H + 8.0;
+        for (i, (c, n, on)) in [
+            (Cmd::Back, "Back (Alt + Left Arrow)", back),
+            (Cmd::Forward, "Forward (Alt + Right Arrow)", fwd),
+            (Cmd::Up, "Up (Alt + Up Arrow)", up),
+            (Cmd::Refresh, "Refresh (F5)", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            add(R::new(11.0 + 48.0 * i as f32, y, 32.0, 32.0), Hot::Cmd(c), n, on);
+        }
+        // Breadcrumbs: as many as fit, dropping from the left.
+        let a = addr_rect(w);
+        add(a, Hot::Address, "Address bar (Ctrl+L)", true);
+        if !self.editing.get() {
+            let crumbs = self.crumbs.borrow();
+            let widths: Vec<f32> = crumbs.iter().map(|c| self.gfx.text_width(&c.title, Font::Body).min(220.0) + 18.0 + 24.0).collect();
+            let room = a.w - 63.0 - 60.0;
+            let mut first = crumbs.len();
+            let mut used = 0.0;
+            while first > 0 && (used + widths[first - 1] <= room || first == crumbs.len()) {
+                first -= 1;
+                used += widths[first];
+            }
+            let mut x = a.x + 63.0;
+            if first > 0 {
+                add(R::new(x, a.y + 4.0, 32.0, 24.0), Hot::Overflow, "More", true);
+                x += 34.0;
+            }
+            for i in first..crumbs.len() {
+                let cw = widths[i].min(a.x + a.w - x - 4.0);
+                add(R::new(x, a.y + 4.0, cw - 24.0, 24.0), Hot::Crumb(i), &crumbs[i].title, true);
+                add(R::new(x + cw - 24.0, a.y + 4.0, 24.0, 24.0), Hot::Arrow(i), &format!("Folders in {}", crumbs[i].title), true);
+                x += cw;
+            }
+        }
+        let s = self.status.borrow();
+        let sel = s.selected > 0;
+        let edit = sel && s.can_edit;
+        let mut cmds: Vec<(f32, f32, Cmd, &str, bool)> = vec![
+            (6.0, 86.0, Cmd::New, "New", true),
+            (103.0, 40.0, Cmd::Cut, "Cut (Ctrl+X)", edit),
+            (151.0, 40.0, Cmd::Copy, "Copy (Ctrl+C)", sel),
+            (199.0, 40.0, Cmd::Paste, "Paste (Ctrl+V)", s.can_paste),
+            (247.0, 40.0, Cmd::Rename, "Rename (F2)", edit),
+            (295.0, 40.0, Cmd::Share, "Share", sel),
+            (343.0, 40.0, Cmd::Delete, "Delete (Delete)", edit || (s.bin && sel)),
+            (394.0, 84.0, Cmd::Sort, "Sort", true),
+            (482.0, 87.0, Cmd::View, "View", true),
+        ];
+        let mut x = 576.0;
+        for (on, c, n) in [
+            (s.zip, Cmd::Extract, "Extract all"),
+            (s.image, Cmd::Wallpaper, "Set as background"),
+            (s.bin, Cmd::EmptyBin, "Empty Recycle Bin"),
+            (s.bin, Cmd::RestoreAll, "Restore all items"),
+        ] {
+            let cw = self.gfx.text_width(n, Font::Body) + 48.0;
+            if on && x + cw < w - 160.0 {
+                cmds.push((x, cw, c, n, s.items > 0));
+                x += cw + 4.0;
+            }
+        }
+        cmds.push((x, 48.0, Cmd::More, "See more", true));
+        let right = w - 95.0;
+        for (x, cw, c, n, on) in cmds {
+            if x + cw <= right || matches!(c, Cmd::New) {
+                add(R::new(x, CMD_Y + 5.0, cw, 38.0), Hot::Cmd(c), n, on);
+            }
+        }
+        add(R::new(right, CMD_Y + 5.0, 85.0, 38.0), Hot::Cmd(Cmd::Details), "Details pane (Alt+Shift+P)", true);
+        *self.spots.borrow_mut() = v;
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hot> {
+        if self.saved_placement.get().is_some() {
+            return None;
+        }
+        self.spots.borrow().iter().rev().find(|s| s.r.has(x, y)).filter(|s| s.enabled).map(|s| s.id)
+    }
+
+    fn paint(&self, dc: HDC) {
+        if self.saved_placement.get().is_some() {
+            return;
+        }
+        let (w, _) = self.size();
+        let s = self.scale();
+        let t = self.theme.get();
+        let r = self.gfx.paint(dc, R::new(0.0, 0.0, w, TOP_H), s, |p| self.draw_top(p, &t, w));
+        if let Err(e) = r {
+            session::log(&format!("paint: {e}"));
+        }
+    }
+
+    fn back(&self, p: &Painter, s: &Spot, t: &Theme) {
+        if self.hot.get() == Some(s.id) && s.enabled {
+            p.round(s.r, 4.0, if self.pressed.get() == Some(s.id) { t.press } else { t.hover });
+        }
+    }
+
+    fn draw_top(&self, p: &Painter, t: &Theme, w: f32) {
+        // Rows below the strip cover the glass.
+        p.fill(R::new(0.0, TABS_H, w, NAV_H), t.nav);
+        p.fill(R::new(0.0, CMD_Y, w, TOP_H - CMD_Y), t.cmd);
+        p.fill(R::new(0.0, CMD_Y, w, 1.0), t.line);
+        p.fill(R::new(0.0, TOP_H - 1.0, w, 1.0), t.line);
+        for x in [96.0, 389.0, 573.0] {
+            if x < w - 100.0 {
+                p.fill(R::new(x, CMD_Y + 9.0, 1.0, 30.0), t.line);
+            }
+        }
+        for r in [addr_rect(w), search_rect(w)] {
+            p.round(r, 4.0, t.field);
+        }
+        let sr = search_rect(w);
+        p.glyph('\u{E721}', R::new(sr.x + sr.w - 32.0, sr.y, 28.0, 32.0), t.dim);
+        let ar = addr_rect(w);
+        if !self.editing.get() {
+            p.glyph('\u{E7F4}', R::new(ar.x + 9.0, ar.y, 24.0, 32.0), t.dim);
+            p.glyph_small('\u{E76C}', R::new(ar.x + 39.0, ar.y, 24.0, 32.0), t.dim);
+        }
+        let details = self.panes.get().details;
+        let spots = self.spots.borrow();
+        for s in spots.iter() {
+            let c = if s.enabled { t.text } else { t.disabled };
+            let r = s.r;
+            match s.id {
+                Hot::Tab(id) => {
+                    let on = id == self.active.get();
+                    if on {
+                        // Rounded at the top, joined to the row below.
+                        p.round(R::new(r.x, r.y, r.w, r.h + 8.0), 8.0, t.nav);
+                    } else if matches!(self.hot.get(), Some(Hot::Tab(i) | Hot::Close(i)) if i == id) {
+                        p.round(R::new(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 6.0), 6.0, t.hover);
+                    }
+                    let tab = self.tabs.borrow().iter().find(|t| t.id == id).cloned();
+                    if let Some(i) = tab.and_then(|t| t.icon.borrow().clone()) {
+                        p.image(&i, R::new(r.x + 12.0, r.y + 8.0, 16.0, 16.0), 1.0);
+                    }
+                    p.text(&s.name, R::new(r.x + 38.0, r.y, r.w - 38.0 - 40.0, r.h), Font::Body, c, false);
+                }
+                Hot::Close(_) => {
+                    self.back(p, s, t);
+                    p.glyph_small('\u{E8BB}', r, t.text);
+                }
+                Hot::NewTab => {
+                    self.back(p, s, t);
+                    p.glyph_small('\u{E710}', r, t.text);
+                }
+                Hot::Address => {}
+                Hot::Overflow => {
+                    self.back(p, s, t);
+                    p.glyph_small('\u{E712}', r, c);
+                }
+                Hot::Crumb(_) => {
+                    self.back(p, s, t);
+                    p.text(&s.name, R::new(r.x + 9.0, r.y, r.w - 10.0, r.h), Font::Body, c, false);
+                }
+                Hot::Arrow(_) => {
+                    self.back(p, s, t);
+                    p.glyph_small('\u{E76C}', r, t.dim);
+                }
+                Hot::Cmd(k) => {
+                    if k == Cmd::Details && details {
+                        p.round(r, 4.0, t.press);
+                    }
+                    self.back(p, s, t);
+                    let accent = if s.enabled { t.accent } else { t.disabled };
+                    match k {
+                        Cmd::Back => p.glyph('\u{E72B}', r, c),
+                        Cmd::Forward => p.glyph('\u{E72A}', r, c),
+                        Cmd::Up => p.glyph('\u{E74A}', r, c),
+                        Cmd::Refresh => p.glyph('\u{E72C}', r, c),
+                        Cmd::Cut => p.glyph('\u{E8C6}', r, accent),
+                        Cmd::Copy => p.glyph('\u{E8C8}', r, accent),
+                        Cmd::Paste => p.glyph('\u{E77F}', r, c),
+                        Cmd::Rename => p.glyph('\u{E8AC}', r, accent),
+                        Cmd::Share => p.glyph('\u{E72D}', r, accent),
+                        Cmd::Delete => p.glyph('\u{E74D}', r, c),
+                        Cmd::More => p.glyph('\u{E712}', r, c),
+                        _ => {
+                            let (g, label, drop) = match k {
+                                Cmd::New => ('\u{ECC8}', "New", true),
+                                Cmd::Sort => ('\u{E8CB}', "Sort", true),
+                                Cmd::View => ('\u{E700}', "View", true),
+                                Cmd::Details => ('\u{E8A0}', "Details", false),
+                                Cmd::Extract => ('\u{E8B7}', "Extract all", false),
+                                Cmd::Wallpaper => ('\u{E91B}', "Set as background", false),
+                                Cmd::EmptyBin => ('\u{E74D}', "Empty Recycle Bin", false),
+                                _ => ('\u{E7A7}', "Restore all items", false),
+                            };
+                            p.glyph(g, R::new(r.x + 8.0, r.y, 24.0, r.h), accent);
+                            p.text(label, R::new(r.x + 38.0, r.y, r.w - 40.0, r.h), Font::Body, c, false);
+                            if drop {
+                                p.glyph_small('\u{E70D}', R::new(r.x + r.w - 22.0, r.y + 1.0, 16.0, r.h), t.dim);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ----- mouse -----
+
+    fn mouse_pos(&self, l: LPARAM) -> (f32, f32) {
+        let s = self.scale();
+        ((l.0 & 0xffff) as i16 as f32 / s, (l.0 >> 16 & 0xffff) as i16 as f32 / s)
+    }
+    fn set_hot(&self, h: Option<Hot>) {
+        if self.hot.get() == h {
+            return;
+        }
+        self.hot.set(h);
+        let name = h.and_then(|h| {
+            // Crumbs and tabs already show their names.
+            if matches!(h, Hot::Crumb(_) | Hot::Address) {
+                return None;
+            }
+            self.spots.borrow().iter().find(|s| s.id == h).map(|s| s.name.clone())
+        });
+        self.set_tip(&name.unwrap_or_default());
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd()), None, false);
+        }
+    }
+    fn mouse_move(&self, x: f32, y: f32) {
+        let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd(), dwHoverTime: 0 };
+        unsafe {
+            let _ = TrackMouseEvent(&mut tme);
+        }
+        if let Some(Hot::Tab(id)) = self.pressed.get() {
+            if (x - self.press_at.get().0).abs() > 6.0 || (y - self.press_at.get().1).abs() > 20.0 {
+                self.drag_tab.set(true);
+            }
+            if self.drag_tab.get() && (0.0..TABS_H).contains(&y) {
+                let over = self.spots.borrow().iter().find_map(|s| match s.id {
+                    Hot::Tab(o) if o != id && s.r.has(x, 12.0) => Some(o),
+                    _ => None,
+                });
+                if let Some(o) = over {
+                    let mut t = self.tabs.borrow_mut();
+                    let at = |t: &[Rc<Tab>], id| t.iter().position(|t| t.id == id);
+                    if let (Some(a), Some(b)) = (at(&t, id), at(&t, o)) {
+                        let moved = t.remove(a);
+                        t.insert(b, moved);
+                    }
+                    drop(t);
+                    self.repaint();
+                }
+            }
+            return;
+        }
+        self.set_hot(self.hit(x, y));
+    }
+    fn button_up(&'static self, x: f32, y: f32) {
+        let was = self.pressed.take();
+        let drag = self.drag_tab.replace(false);
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if let Some(Hot::Tab(id)) = was
+            && drag
+        {
+            // Dropped away from the strip: the tab becomes its own window.
+            if !(-30.0..TABS_H + 40.0).contains(&y) && self.tabs.borrow().len() > 1 {
+                if let Some(t) = self.tab(id) {
+                    session::spawn(&t.place.borrow().parsing());
+                }
+                self.close_tab(id);
+            }
+            self.save_soon();
+            return;
+        }
+        if was.is_some() && was == self.hit(x, y) && !matches!(was, Some(Hot::Tab(_))) {
+            self.press(was.unwrap());
+        }
+        self.repaint();
+    }
+    fn tab_menu(&'static self, id: u32, at: POINT) {
+        let many = self.tabs.borrow().len() > 1;
+        let index = self.tabs.borrow().iter().position(|t| t.id == id).unwrap_or(0);
+        let last = index + 1 == self.tabs.borrow().len();
+        let others = move |right_only: bool| {
+            let ids: Vec<u32> = self.tabs.borrow().iter().enumerate().filter(|(i, t)| t.id != id && (!right_only || *i > index)).map(|(_, t)| t.id).collect();
+            ids.into_iter().for_each(|i| self.close_tab(i));
+        };
+        let items = vec![
+            Item::new("Close tab", '\0', move || self.close_tab(id)),
+            Item::new("Close other tabs", '\0', move || others(false)).enabled(many),
+            Item::new("Close tabs to the right", '\0', move || others(true)).enabled(!last),
+            Item::sep(),
+            Item::new("Duplicate tab", '\0', move || {
+                if let Some(t) = self.tab(id) {
+                    let p = t.place.borrow().clone();
+                    self.open_tab(p, true);
+                }
+            }),
+            Item::new("Reopen closed tab", '\0', move || self.reopen()).accel("Ctrl+Shift+T").enabled(session::has_closed()),
+        ];
+        menu::show(&self.gfx, self.theme.get(), self.hwnd(), Menu { items, ..Default::default() }, at, false);
+    }
+    fn history_menu(&'static self) {
+        let Some(t) = self.current() else { return };
+        let (list, at): (Vec<Pidl>, usize) = {
+            let h = t.history.borrow();
+            (h.list.clone(), h.at)
+        };
+        let from = at.saturating_sub(8);
+        let items = list
+            .into_iter()
+            .enumerate()
+            .skip(from)
+            .take(17)
+            .rev()
+            .map(|(i, p)| {
+                let t = t.clone();
+                Item::new(p.title().replace('&', "&&"), '\0', move || self.travel_to(&t, Some(i))).radio(i == at)
+            })
+            .collect();
+        self.dropdown(Hot::Cmd(Cmd::Back), items);
+    }
+    fn reopen(&'static self) {
+        if let Some(p) = session::take_closed().and_then(|s| Pidl::parse(&s).ok()) {
+            self.open_tab(p, true);
+        }
+    }
+    /// The spot under a screen point: used by drag and drop.
+    pub fn spot_at(&self, pt: POINT) -> Option<Hot> {
+        let mut p = [pt];
+        unsafe {
+            MapWindowPoints(None, Some(self.hwnd()), &mut p);
+        }
+        let s = self.scale();
+        self.hit(p[0].x as f32 / s, p[0].y as f32 / s)
+    }
+    pub fn spot_place(&self, h: Hot) -> Option<Pidl> {
+        match h {
+            Hot::Tab(id) | Hot::Close(id) => self.tab(id).map(|t| t.place.borrow().clone()),
+            Hot::Crumb(i) => self.crumbs.borrow().get(i).map(|c| c.pidl.clone()),
+            _ => None,
+        }
+    }
+
+    // ----- keyboard -----
+
+    /// Handles a queued message before normal dispatch. Returns true if used.
+    pub fn translate(&'static self, m: &MSG) -> bool {
+        unsafe {
+            let class = class_of(m.hwnd);
+            match m.message {
+                WM_XBUTTONUP => {
+                    self.travel(if m.wParam.0 >> 16 == 1 { -1 } else { 1 });
+                    return true;
+                }
+                // Middle click on a folder opens it in a background tab. The
+                // view only knows about selection, so select it first.
+                WM_MBUTTONUP if class == "DirectUIHWND" && self.in_view(m.hwnd) => {
+                    let mk = WPARAM(1);
+                    SendMessageW(m.hwnd, WM_LBUTTONDOWN, Some(mk), Some(m.lParam));
+                    SendMessageW(m.hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(m.lParam));
+                    if let Some(t) = self.current() {
+                        for i in t.selected(8) {
+                            if context::is_folder(&i)
+                                && let Some(p) = Pidl::of(&i)
+                            {
+                                self.open_tab(p, false);
+                            }
+                        }
+                    }
+                    return true;
+                }
+                WM_KEYDOWN | WM_SYSKEYDOWN => {}
+                _ => return self.view_accel(m),
+            }
+            let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
+            let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+            let k = VIRTUAL_KEY(m.wParam.0 as u16);
+            let ch = k.0 as u8 as char;
+            if m.hwnd == self.addr.get() || m.hwnd == self.search.get() {
+                let is_search = m.hwnd == self.search.get();
+                match k {
+                    VK_RETURN if is_search => self.run_search(),
+                    VK_RETURN => self.submit_address(),
+                    VK_ESCAPE if is_search => {
+                        let _ = SetWindowTextW(m.hwnd, w!(""));
+                        self.run_search();
+                        self.focus_soon();
+                    }
+                    VK_ESCAPE => self.end_edit(),
+                    VK_TAB if !ctrl => {
+                        self.focus_soon();
+                    }
+                    _ if ctrl && matches!(ch, 'T' | 'W' | 'N') || (ctrl && k == VK_TAB) || k == VK_F11 => return self.shortcut(k, ctrl, shift, alt),
+                    _ => return false,
+                }
+                return true;
+            }
+            // While a name is being typed every key belongs to the edit box.
+            if class == "Edit" {
+                return self.view_accel(m);
+            }
+            self.shortcut(k, ctrl, shift, alt) || self.view_accel(m)
+        }
+    }
+    fn view_accel(&self, m: &MSG) -> bool {
+        let Some(b) = self.current().and_then(|t| t.browser()) else { return false };
+        if m.hwnd == self.addr.get() || m.hwnd == self.search.get() {
+            return false;
+        }
+        let Ok(i) = b.cast::<IInputObject>() else { return false };
+        // The raw call, because the wrapper hides S_FALSE ("not handled").
+        unsafe { (Interface::vtable(&i).TranslateAcceleratorIO)(i.as_raw(), m) == S_OK }
+    }
+    fn in_view(&self, h: HWND) -> bool {
+        self.current().is_some_and(|t| unsafe { IsChild(t.view.get(), h).as_bool() })
+    }
+    fn shortcut(&'static self, k: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
+        let ch = k.0 as u8 as char;
+        let digit = ch.is_ascii_digit() && ch != '0';
+        let n = (k.0 as usize).wrapping_sub(b'1' as usize);
+        match (ctrl, shift, alt) {
+            (true, false, false) => match k {
+                VK_TAB => self.cycle(1),
+                VK_F4 => self.close_tab(self.active.get()),
+                _ if digit => {
+                    let id = {
+                        let t = self.tabs.borrow();
+                        if n == 8 { t.last() } else { t.get(n) }.map(|t| t.id)
+                    };
+                    if let Some(id) = id {
+                        self.activate(id);
+                    }
+                }
+                _ => match ch {
+                    'T' => self.new_tab(),
+                    'W' => self.close_tab(self.active.get()),
+                    'N' => {
+                        if let Some(t) = self.current() {
+                            session::spawn(&t.place.borrow().parsing());
+                        }
+                    }
+                    'L' => self.begin_edit(),
+                    'E' | 'F' => self.focus_search(),
+                    'R' => self.command(Cmd::Refresh),
+                    _ => return false,
+                },
+            },
+            (true, true, false) => match k {
+                VK_TAB => self.cycle(-1),
+                _ if digit && n < 8 => {
+                    let (m, s) = context::VIEWS[n];
+                    self.set_view(m, s);
+                }
+                _ => match ch {
+                    'T' => self.reopen(),
+                    'N' => {
+                        if let Some(t) = self.current() {
+                            context::report(self, context::new_folder(&t));
+                        }
+                    }
+                    'C' => {
+                        if let Some(t) = self.current() {
+                            context::copy_paths(self, &t);
+                        }
+                    }
+                    _ => return false,
+                },
+            },
+            (false, false, true) => match k {
+                VK_LEFT => self.travel(-1),
+                VK_RIGHT => self.travel(1),
+                VK_UP => self.up(),
+                VK_RETURN => {
+                    if let Some(t) = self.current() {
+                        context::properties(self, &t);
+                    }
+                }
+                _ => match ch {
+                    'D' => self.begin_edit(),
+                    'P' => self.toggle_preview(),
+                    _ => return false,
+                },
+            },
+            (false, true, true) if ch == 'P' => self.toggle_details(),
+            (false, true, false) if k == VK_F10 => return false,
+            (false, false, false) => match k {
+                VK_F5 => self.command(Cmd::Refresh),
+                VK_F3 => self.focus_search(),
+                VK_F4 => self.begin_edit(),
+                VK_F11 => self.full_screen(),
+                VK_BACK => self.travel(-1),
+                _ => return false,
+            },
+            _ => return false,
+        }
+        true
+    }
+    fn focus_search(&self) {
+        unsafe {
+            let _ = SetFocus(Some(self.search.get()));
+            SendMessageW(self.search.get(), EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+
+    // ----- lifetime -----
+
+    pub fn save(&self) {
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        unsafe {
+            let _ = GetWindowPlacement(self.hwnd(), &mut p);
+        }
+        let mut rect = RECT::default();
+        let maximized = p.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+        unsafe {
+            let _ = GetWindowRect(self.hwnd(), &mut rect);
+        }
+        if maximized || p.showCmd == SW_SHOWMINIMIZED.0 as u32 || self.saved_placement.get().is_some() {
+            rect = self.saved_placement.get().map_or(p.rcNormalPosition, |s| s.0.rcNormalPosition);
+        }
+        let tabs = self.tabs.borrow();
+        session::save(&session::State {
+            rect: Some(rect),
+            maximized,
+            panes: self.panes.get(),
+            active: tabs.iter().position(|t| t.id == self.active.get()).unwrap_or(0),
+            tabs: tabs.iter().map(|t| t.search.borrow().as_ref().map_or_else(|| t.place.borrow().parsing(), |s| s.0.parsing())).collect(),
+        });
+    }
+    fn close(&'static self) {
+        if self.closing.replace(true) {
+            return;
+        }
+        self.save();
+        menu::dismiss();
+        for t in self.tabs.borrow().clone() {
+            t.destroy();
+        }
+        unsafe {
+            let _ = windows::Win32::System::Ole::RevokeDragDrop(self.hwnd());
+            let _ = DestroyWindow(self.hwnd());
+        }
+    }
+    fn theme_changed(&self) {
+        let t = Theme::current();
+        if t.dark != self.theme.get().dark {
+            self.theme.set(t);
+            t.apply_process();
+            t.apply_window(self.hwnd());
+            self.control_theme();
+            for tab in self.tabs.borrow().iter() {
+                t.apply_control(tab.view.get());
+            }
+            self.repaint();
+        }
+    }
+}
+
+fn addr_rect(w: f32) -> R {
+    let s = search_rect(w);
+    R::new(201.0, TABS_H + 8.0, (s.x - 8.0 - 201.0).max(60.0), 32.0)
+}
+fn search_rect(w: f32) -> R {
+    let sw = (w * 0.235).clamp(140.0, 360.0);
+    R::new(w - 11.0 - sw, TABS_H + 8.0, sw, 32.0)
+}
+
+fn view_mode(t: &Tab) -> (FOLDERVIEWMODE, i32) {
+    let (mut m, mut s) = (FOLDERVIEWMODE::default(), 0);
+    if let Some(v) = t.folder_view() {
+        unsafe {
+            let _ = v.GetViewModeAndIconSize(&mut m, &mut s);
+        }
+    }
+    (m, s)
+}
+pub fn current_view(t: &Tab) -> (FOLDERVIEWMODE, i32) {
+    view_mode(t)
+}
+
+pub fn can_paste() -> bool {
+    unsafe {
+        let ids = windows::Win32::System::DataExchange::RegisterClipboardFormatW(w!("Shell IDList Array"));
+        let desc = windows::Win32::System::DataExchange::RegisterClipboardFormatW(w!("FileGroupDescriptorW"));
+        [15, ids, desc].iter().any(|f| IsClipboardFormatAvailable(*f).is_ok())
+    }
+}
+
+fn text_of(h: HWND) -> String {
+    let mut b = vec![0u16; unsafe { GetWindowTextLengthW(h) } as usize + 1];
+    let n = unsafe { GetWindowTextW(h, &mut b) } as usize;
+    String::from_utf16_lossy(&b[..n])
+}
+fn class_of(h: HWND) -> String {
+    let mut b = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, &mut b) } as usize;
+    String::from_utf16_lossy(&b[..n])
+}
+fn app_icon() -> HICON {
+    let mut h = HICON::default();
+    unsafe {
+        let _ = SHDefExtractIconW(w!("imageres.dll"), -3, 0, Some(&mut h), None, 32);
+    }
+    h
+}
+
+/// What the accessibility tree reports for the main window.
+pub fn elements() -> Vec<uia::El> {
+    let Some(a) = app() else { return vec![] };
+    let Ok(spots) = a.spots.try_borrow() else { return vec![] };
+    let s = a.scale();
+    let mut o = [POINT::default()];
+    unsafe {
+        MapWindowPoints(Some(a.hwnd()), None, &mut o);
+    }
+    let at = |r: R| {
+        let r = r.px(s);
+        RECT { left: r.left + o[0].x, right: r.right + o[0].x, top: r.top + o[0].y, bottom: r.bottom + o[0].y }
+    };
+    spots
+        .iter()
+        .map(|s| uia::El {
+            name: s.name.clone(),
+            key: s.id.key(),
+            kind: if matches!(s.id, Hot::Tab(_)) { UIA_TabItemControlTypeId } else { UIA_ButtonControlTypeId },
+            rect: at(s.r),
+            enabled: s.enabled,
+            checked: matches!(s.id, Hot::Tab(i) if i == a.active.get()),
+        })
+        .collect()
+}
+
+/// Sits in front of the hosted file view to replace its context menu.
+unsafe extern "system" fn view_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, _: usize, id: usize) -> LRESULT {
+    unsafe {
+        if m == WM_CONTEXTMENU
+            && let Some(a) = app()
+            && !a.bypass_menu.get()
+            && let Some(t) = a.tab(id as u32)
+            && context::show(a, &t, w, l)
+        {
+            return LRESULT(0);
+        }
+        if m == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(h, Some(view_proc), 1);
+        }
+        DefSubclassProc(h, m, w, l)
+    }
+}
+
+unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        let Some(a) = app() else { return DefWindowProcW(h, m, w, l) };
+        if m == WM_NCCREATE {
+            a.hwnd.set(h);
+        }
+        // DWM draws the real caption buttons, including the snap layouts flyout.
+        let mut r = LRESULT(0);
+        if a.saved_placement.get().is_none() && DwmDefWindowProc(h, m, w, l, &mut r).as_bool() {
+            return r;
+        }
+        handle(a, h, m, w, l).unwrap_or_else(|| DefWindowProcW(h, m, w, l))
+    }
+}
+
+unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    unsafe {
+        match m {
+            WM_NCCALCSIZE if w.0 != 0 && a.saved_placement.get().is_none() => {
+                let p = &mut *(l.0 as *mut NCCALCSIZE_PARAMS);
+                let top = p.rgrc[0].top;
+                DefWindowProcW(h, m, w, l);
+                p.rgrc[0].top = top;
+                if IsZoomed(h).as_bool() {
+                    let dpi = GetDpiForWindow(h);
+                    p.rgrc[0].top += GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                }
+            }
+            WM_NCHITTEST => {
+                let r = DefWindowProcW(h, m, w, l);
+                if r.0 != HTCLIENT as isize {
+                    return Some(r);
+                }
+                let mut p = [POINT { x: (l.0 & 0xffff) as i16 as i32, y: (l.0 >> 16 & 0xffff) as i16 as i32 }];
+                MapWindowPoints(None, Some(h), &mut p);
+                let s = a.scale();
+                let (x, y) = (p[0].x as f32 / s, p[0].y as f32 / s);
+                if a.saved_placement.get().is_some() || y >= TABS_H {
+                    return Some(LRESULT(HTCLIENT as isize));
+                }
+                if y < 6.0 && !IsZoomed(h).as_bool() {
+                    return Some(LRESULT(HTTOP as isize));
+                }
+                return Some(LRESULT(if a.hit(x, y).is_some() { HTCLIENT } else { HTCAPTION } as isize));
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                a.paint(dc);
+                let _ = EndPaint(h, &ps);
+            }
+            WM_ERASEBKGND => return Some(LRESULT(1)),
+            WM_SIZE => {
+                if w.0 != SIZE_MINIMIZED as usize {
+                    a.layout();
+                    a.save_soon();
+                }
+            }
+            WM_MOVE => a.save_soon(),
+            WM_GETMINMAXINFO => {
+                let i = &mut *(l.0 as *mut MINMAXINFO);
+                let s = a.scale();
+                i.ptMinTrackSize = POINT { x: (520.0 * s) as i32, y: (320.0 * s) as i32 };
+            }
+            WM_DPICHANGED => {
+                let r = &*(l.0 as *const RECT);
+                a.control_font();
+                a.frame();
+                let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            WM_ACTIVATE => {
+                if w.0 & 0xffff == 0 {
+                    menu::dismiss();
+                } else {
+                    a.status_soon();
+                }
+                a.frame();
+                return None;
+            }
+            WM_SETFOCUS => {
+                a.focus_soon();
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                a.theme_changed();
+                return None;
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = a.mouse_pos(l);
+                a.mouse_move(x, y);
+            }
+            WM_MOUSELEAVE => a.set_hot(None),
+            WM_NCMOUSEMOVE => {
+                a.set_hot(None);
+                return None;
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let (x, y) = a.mouse_pos(l);
+                let hit = a.hit(x, y);
+                a.set_hot(hit);
+                a.pressed.set(hit);
+                a.press_at.set((x, y));
+                if hit.is_some() {
+                    SetCapture(h);
+                }
+                if let Some(t @ Hot::Tab(_)) = hit {
+                    a.press(t);
+                }
+                a.repaint();
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = a.mouse_pos(l);
+                a.button_up(x, y);
+            }
+            WM_CAPTURECHANGED => {
+                a.pressed.set(None);
+                a.drag_tab.set(false);
+            }
+            WM_MBUTTONUP => {
+                let (x, y) = a.mouse_pos(l);
+                match a.hit(x, y) {
+                    Some(Hot::Tab(id) | Hot::Close(id)) => a.close_tab(id),
+                    Some(c @ Hot::Crumb(_)) => {
+                        if let Some(p) = a.spot_place(c) {
+                            a.open_tab(p, false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = a.mouse_pos(l);
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                match a.hit(x, y) {
+                    Some(Hot::Tab(id) | Hot::Close(id)) => a.tab_menu(id, p),
+                    Some(Hot::Cmd(Cmd::Back | Cmd::Forward)) => a.history_menu(),
+                    Some(c @ (Hot::Crumb(_) | Hot::Address)) => {
+                        let place = a.spot_place(c).or_else(|| a.current().map(|t| t.place.borrow().clone()));
+                        if let Some(place) = place {
+                            let text = place.path().unwrap_or_else(|| place.parsing());
+                            let q = place.clone();
+                            let items = vec![
+                                Item::new("Copy address", '\u{E8C8}', move || context::set_clipboard(h, &text)),
+                                Item::new("Edit address", '\u{E70F}', move || a.begin_edit()),
+                                Item::sep(),
+                                Item::new("Open in new tab", '\u{E8A7}', move || a.open_tab(place.clone(), true)),
+                                Item::new("Open in new window", '\u{E78B}', move || session::spawn(&q.parsing())),
+                            ];
+                            menu::show(&a.gfx, a.theme.get(), h, Menu { items, ..Default::default() }, p, false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WM_COMMAND if w.0 >> 16 == EN_CHANGE_CODE && w.0 & 0xffff == 2 => {
+                if !a.muting.get() {
+                    SetTimer(Some(h), T_SEARCH, 500, None);
+                }
+            }
+            WM_COMMAND if w.0 >> 16 == EN_KILLFOCUS as usize && w.0 & 0xffff == 1 => a.end_edit(),
+            WM_CTLCOLOREDIT => {
+                let t = a.theme.get();
+                let dc = HDC(w.0 as _);
+                SetTextColor(dc, t.text.colorref());
+                SetBkColor(dc, t.field.colorref());
+                return Some(LRESULT(a.field_brush.get().0 as isize));
+            }
+            WM_TIMER => {
+                let _ = KillTimer(Some(h), w.0);
+                match w.0 {
+                    T_STATUS => a.update_status(),
+                    T_SEARCH => a.run_search(),
+                    T_SAVE => a.save(),
+                    T_TREE => {
+                        if let Some(t) = a.current() {
+                            t.sync_tree();
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            WM_ADDRESS => a.address_ready(*Box::from_raw(l.0 as *mut Address)),
+            WM_FOUND => a.found(*Box::from_raw(l.0 as *mut Found)),
+            WM_CHILDREN => {
+                let c = *Box::from_raw(l.0 as *mut Children);
+                let items = c.list.into_iter().map(|(n, p, i)| Item {
+                    icon: i.map_or(menu::Icon::None, |i| menu::Icon::Image(Rc::new(i))),
+                    ..Item::new(n.replace('&', "&&"), '\0', move || a.go(&p))
+                });
+                a.dropdown(c.spot, items.collect());
+            }
+            WM_PRESS => {
+                if let Some(hot) = Hot::from_key(w.0) {
+                    a.press(hot);
+                }
+            }
+            WM_FOCUS_VIEW => {
+                let edits = [a.addr.get(), a.search.get()];
+                let f = GetFocus();
+                if let Some(t) = a.current()
+                    && (GetForegroundWindow() == h || f == h)
+                    && !(a.editing.get() && f == edits[0])
+                    && !a.in_view(f)
+                {
+                    t.focus_view();
+                }
+            }
+            WM_GETOBJECT => return uia::get_object(h, w, l, false),
+            WM_CLOSE => a.close(),
+            WM_ENDSESSION if w.0 != 0 => a.save(),
+            WM_DESTROY => PostQuitMessage(0),
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn element_keys_round_trip() {
+        let mut all = vec![Hot::NewTab, Hot::Overflow, Hot::Address, Hot::Crumb(3), Hot::Arrow(4), Hot::Tab(7), Hot::Close(7)];
+        all.extend(CMDS.map(Hot::Cmd));
+        for h in all {
+            assert_eq!(Hot::from_key(h.key()), Some(h));
+        }
+        assert_eq!(Hot::from_key(0), None);
+        assert_eq!(Hot::from_key(999), None);
+    }
+    #[test]
+    fn bars_never_overlap() {
+        for w in [520.0, 700.0, 1184.0, 3840.0] {
+            let (a, s) = (addr_rect(w), search_rect(w));
+            assert!(a.x + a.w <= s.x && s.x + s.w <= w, "{w}");
+        }
+    }
+}

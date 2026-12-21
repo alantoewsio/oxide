@@ -1,0 +1,15 @@
+use embed_manifest::manifest::{ActiveCodePage, DpiAwareness, SupportedOS::Windows10};
+use embed_manifest::{embed_manifest, new_manifest};
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        embed_manifest(
+            new_manifest("Oxide.FileExplorer")
+                .dpi_awareness(DpiAwareness::PerMonitorV2)
+                .active_code_page(ActiveCodePage::Utf8)
+                .supported_os(Windows10..=Windows10),
+        )
+        .expect("embed manifest");
+    }
+}
