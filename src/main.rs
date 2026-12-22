@@ -1,20 +1,27 @@
 //! Oxide: a file explorer for Windows 11.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assoc;
 mod context;
 mod dnd;
+mod doc;
 mod ext;
 mod gfx;
 mod menu;
+mod prefs;
 mod search;
 mod session;
+mod settings;
 mod shell;
+mod spell;
 mod tab;
+mod text;
 mod theme;
 mod uia;
 mod window;
 
 use shell::Pidl;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::Shell::{SHCreateThreadRef, SHSetThreadRef, SetCurrentProcessExplicitAppUserModelID};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -29,6 +36,51 @@ fn main() {
             MessageBoxW(None, &m, w!("Oxide"), MB_OK | MB_ICONERROR);
         }
         std::process::exit(1);
+    }
+}
+
+/// The command line: folders, files and Oxide's own switches.
+#[derive(Default)]
+struct Args {
+    places: Vec<String>,
+    files: Vec<std::path::PathBuf>,
+    ghosts: Vec<String>,
+    tab: bool,
+    new_window: bool,
+    new_doc: bool,
+    settings: bool,
+    restore: bool,
+    register: bool,
+    unregister: bool,
+    report: bool,
+}
+impl Args {
+    fn read(args: impl Iterator<Item = String>) -> Args {
+        let mut o = Args::default();
+        let mut it = args.peekable();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--tab" => o.tab = true,
+                "--new-window" => o.new_window = true,
+                "--new" => o.new_doc = true,
+                "--settings" => o.settings = true,
+                "--restore" => o.restore = true,
+                "--register" => o.register = true,
+                "--unregister" => o.unregister = true,
+                "--assoc-report" => o.report = true,
+                "--ghost" => o.ghosts.extend(it.next()),
+                _ => {
+                    let c = shell::clean_address(&a);
+                    let p = std::path::Path::new(&c);
+                    if p.is_file() {
+                        o.files.push(std::path::absolute(p).unwrap_or(p.to_path_buf()));
+                    } else {
+                        o.places.push(c);
+                    }
+                }
+            }
+        }
+        o
     }
 }
 
@@ -53,17 +105,61 @@ fn start() -> Result<()> {
         });
 
         let state = session::load();
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        let mut places: Vec<Pidl> = args.iter().filter_map(|a| Pidl::parse(&shell::clean_address(a)).ok()).collect();
-        let restore = places.is_empty() && args.iter().any(|a| a == "--restore");
+        let a = Args::read(std::env::args().skip(1));
+        if a.register || a.unregister || a.report {
+            if a.register {
+                assoc::register();
+            }
+            if a.unregister {
+                assoc::unregister();
+            }
+            if a.report {
+                let _ = std::fs::write(shell::data_dir().join("assoc-report.txt"), assoc::report());
+            }
+            OleUninitialize();
+            return Ok(());
+        }
+        // Files go to the newest window when the editor opens files in tabs.
+        let to_tab = a.tab || settings::is(settings::OPEN, "tab");
+        if !a.files.is_empty() && to_tab && !a.new_window && a.ghosts.is_empty() && assoc::forward(&a.files) {
+            OleUninitialize();
+            return Ok(());
+        }
+        let mut starts: Vec<window::Start> = vec![];
+        let restore = a.places.is_empty() && a.restore;
         if restore {
-            places = state.tabs.iter().filter_map(|t| Pidl::parse(t).ok()).collect();
+            starts.extend(state.tabs.iter().filter_map(|t| Pidl::parse(t).ok()).map(window::Start::Folder));
+        } else {
+            starts.extend(a.places.iter().filter_map(|p| Pidl::parse(p).ok()).map(window::Start::Folder));
         }
-        if places.is_empty() {
-            places.push(session::home()?);
+        let mut active = if restore { state.active.min(starts.len().saturating_sub(1)) } else { 0 };
+        // A window started on its own (not handed a ghost) picks up the last session.
+        if a.ghosts.is_empty() && !a.new_window {
+            starts.extend(doc::orphans().into_iter().map(|g| window::Start::Doc(doc::Spec { ghost: Some(g), ..Default::default() })));
         }
-        let active = if restore { state.active.min(places.len() - 1) } else { 0 };
-        let app = window::App::start(places, active, &state)?;
+        for g in &a.ghosts {
+            active = starts.len();
+            starts.push(window::Start::Doc(doc::Spec { ghost: Some(g.clone()), ..Default::default() }));
+        }
+        for f in &a.files {
+            if !doc::is_supported(f) && !doc::looks_like_text(f) && !doc::confirm_binary(HWND::default(), f) {
+                continue;
+            }
+            active = starts.len();
+            starts.push(window::Start::Doc(doc::Spec { path: Some(f.clone()), ..Default::default() }));
+        }
+        if a.new_doc {
+            active = starts.len();
+            starts.push(window::Start::Doc(doc::Spec::default()));
+        }
+        if a.settings {
+            active = starts.len();
+            starts.push(window::Start::Settings);
+        }
+        if starts.is_empty() {
+            starts.push(window::Start::Folder(session::home()?));
+        }
+        let app = window::App::start(starts, active, &state)?;
 
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {

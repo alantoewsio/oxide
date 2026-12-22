@@ -62,6 +62,8 @@ pub enum Font {
     Small,
     Icon,
     IconSmall,
+    Title,
+    Subtitle,
 }
 
 /// 32-bit premultiplied pixels; `id` keys the per-render-target bitmap cache.
@@ -161,6 +163,8 @@ impl Gfx {
             Font::Small => (w!("Segoe UI Variable Text"), 11.5, DWRITE_FONT_WEIGHT_NORMAL),
             Font::Icon => (w!("Segoe Fluent Icons"), 16.0, DWRITE_FONT_WEIGHT_NORMAL),
             Font::IconSmall => (w!("Segoe Fluent Icons"), 10.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Font::Title => (w!("Segoe UI Variable Display"), 28.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            Font::Subtitle => (w!("Segoe UI Variable Text"), 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
         };
         unsafe {
             let t = self.dwrite.CreateTextFormat(name, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""))?;
@@ -282,6 +286,18 @@ impl Painter<'_> {
             unsafe {
                 self.rt.DrawText(&u, &font, &self.at(r).d2d(), &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL)
             }
+        }
+    }
+    /// Text in any installed font, for previews of the editor's font.
+    pub fn text_in(&self, s: &str, r: R, family: &str, size: f32, weight: u16, italic: bool, c: C) {
+        let Some(b) = self.brush(c) else { return };
+        let u: Vec<u16> = s.encode_utf16().collect();
+        let style = if italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL };
+        unsafe {
+            let Ok(f) = self.g.dwrite.CreateTextFormat(&HSTRING::from(family), None, DWRITE_FONT_WEIGHT(weight as i32), style, DWRITE_FONT_STRETCH_NORMAL, size, w!("")) else { return };
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            self.rt.DrawText(&u, &f, &self.at(r).d2d(), &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL)
         }
     }
     pub fn glyph(&self, g: char, r: R, c: C) {

@@ -77,6 +77,12 @@ impl Theme {
             Ok("light") => return LIGHT,
             _ => {}
         }
+        // Oxide's own App theme setting comes next.
+        match crate::settings::get(crate::settings::THEME).as_str() {
+            "dark" => return DARK,
+            "light" => return LIGHT,
+            _ => {}
+        }
         let key = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
         if reg_dword(HKEY_CURRENT_USER, key, "AppsUseLightTheme") == Some(0) { DARK } else { LIGHT }
     }
@@ -94,6 +100,10 @@ impl Theme {
                 flush();
             }
         }
+    }
+    /// Background behind inline code in the editor.
+    pub fn code(&self) -> C {
+        if self.dark { C(0xff2b2b2b) } else { C(0xfff0f0f0) }
     }
     pub fn apply_window(&self, h: HWND) {
         let v = BOOL::from(self.dark);

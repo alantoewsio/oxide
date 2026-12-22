@@ -91,6 +91,9 @@ pub fn log(m: &str) {
 
 /// Where new tabs and windows start.
 pub fn home() -> windows::core::Result<Pidl> {
+    if crate::settings::is("browse.start", "thispc") {
+        return Pidl::parse(THIS_PC).or_else(|_| Pidl::parse(HOME));
+    }
     Pidl::parse(HOME).or_else(|_| Pidl::parse(THIS_PC))
 }
 
@@ -100,6 +103,22 @@ pub fn spawn(place: &str) {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).arg(place).spawn();
     }
+}
+
+/// A window of its own for an empty document.
+pub fn spawn_editor() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).args(["--new-window", "--new"]).spawn();
+    }
+}
+/// A window of its own that takes over a document's unsaved work.
+pub fn spawn_ghost(ghost: &str) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).args(["--new-window", "--ghost", ghost]).spawn();
+    }
+}
+pub fn clear_closed() {
+    CLOSED.with(|c| c.borrow_mut().clear());
 }
 
 thread_local! {

@@ -2,9 +2,12 @@
 use crate::gfx::*;
 use crate::menu::{self, Item, Menu};
 use crate::shell::*;
-use crate::tab::{Tab, cmd};
+use crate::doc::{self, Doc, Spec};
+use crate::prefs::{Prefs, Section};
+use crate::settings::{self as cfg};
+use crate::tab::{Kind, Tab, cmd};
 use crate::theme::Theme;
-use crate::{context, dnd, search, session, uia};
+use crate::{assoc, context, dnd, search, session, uia};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
@@ -32,10 +35,12 @@ const WM_CHILDREN: u32 = WM_APP + 2;
 pub const WM_PRESS: u32 = WM_APP + 4;
 const WM_FOCUS_VIEW: u32 = WM_APP + 5;
 const WM_FOUND: u32 = WM_APP + 6;
+const WM_OPEN_DOCS: u32 = WM_APP + 7;
 const T_STATUS: usize = 1;
 const T_SEARCH: usize = 2;
 const T_SAVE: usize = 3;
 const T_TREE: usize = 4;
+const T_ASSOC: usize = 5;
 const EN_CHANGE_CODE: usize = 0x300;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -67,11 +72,19 @@ pub enum Cmd {
     Wallpaper,
     EmptyBin,
     RestoreAll,
+    Settings,
 }
-const CMDS: [Cmd; 19] = [
+const CMDS: [Cmd; 20] = [
     Cmd::Back, Cmd::Forward, Cmd::Up, Cmd::Refresh, Cmd::New, Cmd::Cut, Cmd::Copy, Cmd::Paste, Cmd::Rename, Cmd::Share, Cmd::Delete,
-    Cmd::Sort, Cmd::View, Cmd::More, Cmd::Details, Cmd::Extract, Cmd::Wallpaper, Cmd::EmptyBin, Cmd::RestoreAll,
+    Cmd::Sort, Cmd::View, Cmd::More, Cmd::Details, Cmd::Extract, Cmd::Wallpaper, Cmd::EmptyBin, Cmd::RestoreAll, Cmd::Settings,
 ];
+
+/// What a window opens with.
+pub enum Start {
+    Folder(Pidl),
+    Doc(Spec),
+    Settings,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hot {
@@ -163,6 +176,8 @@ pub struct App {
     /// The navigation pane may still highlight the previous folder.
     tree_stale: Cell<bool>,
     closing: Cell<bool>,
+    /// Files handed over by another Oxide process, opened after the hand-over.
+    incoming: RefCell<Vec<std::path::PathBuf>>,
 }
 
 thread_local! {
@@ -190,7 +205,7 @@ struct Children {
 
 impl App {
     /// Builds the window. It lives for the whole process, hence `'static`.
-    pub fn start(places: Vec<Pidl>, active: usize, state: &session::State) -> Result<&'static App> {
+    pub fn start(starts: Vec<Start>, active: usize, state: &session::State) -> Result<&'static App> {
         let theme = Theme::current();
         theme.apply_process();
         let a: &'static App = Box::leak(Box::new(App {
@@ -219,13 +234,42 @@ impl App {
             bypass_menu: Cell::new(false),
             tree_stale: Cell::new(false),
             closing: Cell::new(false),
+            incoming: Default::default(),
         }));
         APP.set(Some(a));
-        for p in places {
+        let mut active_id = None;
+        for (i, s) in starts.into_iter().enumerate() {
             let id = a.next.replace(a.next.get() + 1);
-            a.tabs.borrow_mut().push(Rc::new(Tab::new(id, p)));
+            let tab = match s {
+                Start::Folder(p) => Some(Tab::new(id, p)),
+                Start::Doc(spec) => match Doc::new(a, id, spec) {
+                    Ok(d) => {
+                        d.save_ghost();
+                        Some(Tab::other(id, Kind::Doc(d), session::home()?))
+                    }
+                    Err(e) => {
+                        session::log(&e);
+                        let m = HSTRING::from(e);
+                        unsafe {
+                            MessageBoxW(None, &m, w!("Oxide"), MB_OK | MB_ICONERROR);
+                        }
+                        None
+                    }
+                },
+                Start::Settings => Some(Tab::other(id, Kind::Settings(Prefs::new(a, id, Section::Editor)), session::home()?)),
+            };
+            if let Some(t) = tab {
+                if i == active {
+                    active_id = Some(id);
+                }
+                a.tabs.borrow_mut().push(Rc::new(t));
+            }
         }
-        let first = a.tabs.borrow().get(active).or(a.tabs.borrow().first()).map(|t| t.id).unwrap_or(0);
+        if a.tabs.borrow().is_empty() {
+            let id = a.next.replace(a.next.get() + 1);
+            a.tabs.borrow_mut().push(Rc::new(Tab::new(id, session::home()?)));
+        }
+        let first = active_id.or(a.tabs.borrow().first().map(|t| t.id)).unwrap_or(0);
         a.active.set(first);
         unsafe {
             let inst = GetModuleHandleW(None)?;
@@ -263,6 +307,8 @@ impl App {
         let target: windows::Win32::System::Ole::IDropTarget = dnd::Target::new(a).into();
         unsafe {
             let _ = windows::Win32::System::Ole::RegisterDragDrop(a.hwnd(), &target);
+            // After an update: are text files still Oxide's?
+            SetTimer(Some(a.hwnd()), T_ASSOC, 2500, None);
         }
         Ok(a)
     }
@@ -368,7 +414,8 @@ impl App {
     fn body(&self) -> RECT {
         let (w, h) = self.size();
         let full = self.saved_placement.get().is_some();
-        let top = if full { 0.0 } else { TOP_H };
+        let folder = self.current().is_none_or(|t| t.is_folder());
+        let top = if full { 0.0 } else if folder { TOP_H } else { TABS_H };
         R::new(0.0, top, w, (h - top).max(1.0)).px(self.scale())
     }
     pub fn activate(&'static self, id: u32) {
@@ -401,6 +448,12 @@ impl App {
         self.repaint();
     }
     pub fn close_tab(&'static self, id: u32) {
+        if let Some(d) = self.tab(id).and_then(|t| t.doc()) {
+            if !d.confirm_close() {
+                return;
+            }
+            d.discard();
+        }
         if self.tabs.borrow().len() <= 1 {
             unsafe {
                 let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -418,7 +471,15 @@ impl App {
             }
         }
         let t = self.tabs.borrow_mut().remove(i);
-        session::remember_closed(&t.place.borrow().parsing());
+        match &t.kind {
+            Kind::Folder => session::remember_closed(&t.place.borrow().parsing()),
+            Kind::Doc(d) => {
+                if let Some(p) = &*d.path.borrow() {
+                    session::remember_closed(&format!("doc:{}", p.display()));
+                }
+            }
+            Kind::Settings(_) => {}
+        }
         t.destroy();
         self.save_soon();
         self.repaint();
@@ -437,6 +498,7 @@ impl App {
     pub fn view_created(&'static self, id: u32, view: HWND) {
         if let Some(t) = self.tab(id) {
             t.view.set(view);
+            t.apply_flags();
         }
         crate::tab::view_theme(&self.theme.get(), view);
         unsafe {
@@ -512,6 +574,17 @@ impl App {
     /// Refreshes everything that depends on which folder is shown.
     fn place_changed(&'static self) {
         let Some(t) = self.current() else { return };
+        if !t.is_folder() {
+            let title = match t.doc() {
+                Some(d) => format!("{}{} - Oxide", if d.dirty() { "*" } else { "" }, d.path.borrow().as_ref().filter(|_| cfg::on("view.fullpath")).map_or_else(|| d.title(), |p| p.display().to_string())),
+                None => "Settings - Oxide".to_string(),
+            };
+            unsafe {
+                let _ = SetWindowTextW(self.hwnd(), &HSTRING::from(title));
+            }
+            self.layout();
+            return;
+        }
         let mut crumbs = vec![];
         let mut c = Some(match &*t.search.borrow() {
             Some((from, _)) => from.clone(),
@@ -532,8 +605,9 @@ impl App {
             None => title.clone(),
         };
         let query = t.search.borrow().as_ref().map(|s| s.1.clone()).unwrap_or_default();
+        let shown = if cfg::on("view.fullpath") && t.search.borrow().is_none() { t.place.borrow().path().unwrap_or(title.clone()) } else { title.clone() };
         unsafe {
-            let _ = SetWindowTextW(self.hwnd(), &HSTRING::from(format!("{title} - Oxide")));
+            let _ = SetWindowTextW(self.hwnd(), &HSTRING::from(format!("{shown} - Oxide")));
             let cue = HSTRING::from(format!("Search {base}"));
             SendMessageW(self.search.get(), EM_SETCUEBANNER, Some(WPARAM(0)), Some(LPARAM(cue.as_ptr() as isize)));
         }
@@ -802,6 +876,7 @@ impl App {
                 t.view_command(cmd::SELECT_ALL);
                 context::report(self, t.verb("undelete"));
             }
+            Cmd::Settings => self.open_settings(Section::Browsing),
         }
         self.status_soon();
     }
@@ -861,9 +936,8 @@ impl App {
         }
         let tab = t.clone();
         v.push(Item::new("Properties", '\u{E90F}', move || context::properties(self, &tab)).accel("Alt+Enter"));
-        v.push(Item::new("Options", '\u{E713}', move || {
-            context::run(self.hwnd(), "rundll32.exe", "shell32.dll,Options_RunDLL 0", None);
-        }));
+        // Oxide's own options, kept apart from File Explorer's.
+        v.push(Item::new("Options", '\u{E713}', move || self.open_settings(Section::Browsing)));
         v
     }
 
@@ -913,6 +987,10 @@ impl App {
         };
         place(self.search.get(), R::new(search.x + 12.0, search.y + 7.0, search.w - 46.0, 18.0));
         place(self.addr.get(), R::new(addr.x + 12.0, addr.y + 7.0, addr.w - 24.0, 18.0));
+        let folder = self.current().is_none_or(|t| t.is_folder());
+        unsafe {
+            let _ = ShowWindow(self.search.get(), if folder && self.saved_placement.get().is_none() { SW_SHOW } else { SW_HIDE });
+        }
         if let Some(t) = self.current() {
             t.set_rect(self.body());
         }
@@ -940,7 +1018,10 @@ impl App {
             x += tw;
         }
         add(R::new(x + 4.0, 12.0, 32.0, 24.0), Hot::NewTab, "Add new tab (Ctrl+T)", true);
-        let Some(t) = self.current() else { return };
+        let Some(t) = self.current().filter(|t| t.is_folder()) else {
+            *self.spots.borrow_mut() = v;
+            return;
+        };
         let (back, fwd) = {
             let h = t.history.borrow();
             (h.can_back(), h.can_forward())
@@ -1011,13 +1092,14 @@ impl App {
             }
         }
         cmds.push((x, 48.0, Cmd::More, "See more", true));
-        let right = w - 95.0;
+        let right = w - 95.0 - 44.0;
         for (x, cw, c, n, on) in cmds {
             if x + cw <= right || matches!(c, Cmd::New) {
                 add(R::new(x, CMD_Y + 5.0, cw, 38.0), Hot::Cmd(c), n, on);
             }
         }
         add(R::new(right, CMD_Y + 5.0, 85.0, 38.0), Hot::Cmd(Cmd::Details), "Details pane (Alt+Shift+P)", true);
+        add(R::new(w - 50.0, CMD_Y + 5.0, 40.0, 38.0), Hot::Cmd(Cmd::Settings), "Settings", true);
         *self.spots.borrow_mut() = v;
     }
 
@@ -1035,7 +1117,8 @@ impl App {
         let (w, _) = self.size();
         let s = self.scale();
         let t = self.theme.get();
-        let r = self.gfx.paint(dc, R::new(0.0, 0.0, w, TOP_H), s, |p| self.draw_top(p, &t, w));
+        let folder = self.current().is_none_or(|t| t.is_folder());
+        let r = self.gfx.paint(dc, R::new(0.0, 0.0, w, if folder { TOP_H } else { TABS_H }), s, |p| self.draw_top(p, &t, w, folder));
         if let Err(e) = r {
             session::log(&format!("paint: {e}"));
         }
@@ -1047,8 +1130,11 @@ impl App {
         }
     }
 
-    fn draw_top(&self, p: &Painter, t: &Theme, w: f32) {
+    fn draw_top(&self, p: &Painter, t: &Theme, w: f32, folder: bool) {
         // Rows below the strip cover the glass.
+        if !folder {
+            return self.draw_spots(p, t);
+        }
         p.fill(R::new(0.0, TABS_H, w, NAV_H), t.nav);
         p.fill(R::new(0.0, CMD_Y, w, TOP_H - CMD_Y), t.cmd);
         p.fill(R::new(0.0, CMD_Y, w, 1.0), t.line);
@@ -1068,6 +1154,9 @@ impl App {
             p.glyph('\u{E7F4}', R::new(ar.x + 9.0, ar.y, 24.0, 32.0), t.dim);
             p.glyph_small('\u{E76C}', R::new(ar.x + 39.0, ar.y, 24.0, 32.0), t.dim);
         }
+        self.draw_spots(p, t);
+    }
+    fn draw_spots(&self, p: &Painter, t: &Theme) {
         let details = self.panes.get().details;
         let spots = self.spots.borrow();
         for s in spots.iter() {
@@ -1083,14 +1172,24 @@ impl App {
                         p.round(R::new(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 6.0), 6.0, t.hover);
                     }
                     let tab = self.tabs.borrow().iter().find(|t| t.id == id).cloned();
-                    if let Some(i) = tab.and_then(|t| t.icon.borrow().clone()) {
-                        p.image(&i, R::new(r.x + 12.0, r.y + 8.0, 16.0, 16.0), 1.0);
+                    let icon = tab.as_ref().and_then(|t| t.icon.borrow().clone());
+                    match (icon, tab.as_ref().map(|t| &t.kind)) {
+                        (Some(i), _) => p.image(&i, R::new(r.x + 12.0, r.y + 8.0, 16.0, 16.0), 1.0),
+                        (None, Some(Kind::Doc(_))) => p.glyph('\u{E8A5}', R::new(r.x + 8.0, r.y + 4.0, 24.0, 24.0), t.text),
+                        (None, Some(Kind::Settings(_))) => p.glyph('\u{E713}', R::new(r.x + 8.0, r.y + 4.0, 24.0, 24.0), t.text),
+                        _ => {}
                     }
                     p.text(&s.name, R::new(r.x + 38.0, r.y, r.w - 38.0 - 40.0, r.h), Font::Body, c, false);
                 }
-                Hot::Close(_) => {
-                    self.back(p, s, t);
-                    p.glyph_small('\u{E8BB}', r, t.text);
+                Hot::Close(id) => {
+                    // Unsaved documents show a dot until pointed at, as editors do.
+                    let dirty = self.tab(id).and_then(|t| t.doc()).is_some_and(|d| d.dirty());
+                    if dirty && self.hot.get() != Some(s.id) {
+                        p.glyph_small('\u{E91F}', r, t.text);
+                    } else {
+                        self.back(p, s, t);
+                        p.glyph_small('\u{E8BB}', r, t.text);
+                    }
                 }
                 Hot::NewTab => {
                     self.back(p, s, t);
@@ -1127,6 +1226,7 @@ impl App {
                         Cmd::Share => p.glyph('\u{E72D}', r, accent),
                         Cmd::Delete => p.glyph('\u{E74D}', r, c),
                         Cmd::More => p.glyph('\u{E712}', r, c),
+                        Cmd::Settings => p.glyph('\u{E713}', r, c),
                         _ => {
                             let (g, label, drop) = match k {
                                 Cmd::New => ('\u{ECC8}', "New", true),
@@ -1214,7 +1314,15 @@ impl App {
             // Dropped away from the strip: the tab becomes its own window.
             if !(-30.0..TABS_H + 40.0).contains(&y) && self.tabs.borrow().len() > 1 {
                 if let Some(t) = self.tab(id) {
-                    session::spawn(&t.place.borrow().parsing());
+                    match t.doc() {
+                        Some(d) => {
+                            // The new window takes over the unsaved work.
+                            d.hand_over();
+                            session::spawn_ghost(&d.ghost.borrow());
+                        }
+                        None if t.is_folder() => session::spawn(&t.place.borrow().parsing()),
+                        None => {}
+                    }
                 }
                 self.close_tab(id);
             }
@@ -1241,10 +1349,17 @@ impl App {
             Item::sep(),
             Item::new("Duplicate tab", '\0', move || {
                 if let Some(t) = self.tab(id) {
-                    let p = t.place.borrow().clone();
-                    self.open_tab(p, true);
+                    match t.doc() {
+                        Some(d) => self.open_doc(Spec { path: d.path.borrow().clone(), markdown: d.markdown.get(), ..Default::default() }, true),
+                        None if t.is_folder() => {
+                            let p = t.place.borrow().clone();
+                            self.open_tab(p, true);
+                        }
+                        None => {}
+                    }
                 }
-            }),
+            })
+            .enabled(self.tab(id).is_some_and(|t| t.is_folder() || t.doc().is_some_and(|d| d.path.borrow().is_some()))),
             Item::new("Reopen closed tab", '\0', move || self.reopen()).accel("Ctrl+Shift+T").enabled(session::has_closed()),
         ];
         menu::show(&self.gfx, self.theme.get(), self.hwnd(), Menu { items, ..Default::default() }, at, false);
@@ -1270,7 +1385,10 @@ impl App {
         self.dropdown(Hot::Cmd(Cmd::Back), items);
     }
     fn reopen(&'static self) {
-        if let Some(p) = session::take_closed().and_then(|s| Pidl::parse(&s).ok()) {
+        let Some(s) = session::take_closed() else { return };
+        if let Some(path) = s.strip_prefix("doc:") {
+            self.open_doc(Spec { path: Some(path.into()), ..Default::default() }, true);
+        } else if let Ok(p) = Pidl::parse(&s) {
             self.open_tab(p, true);
         }
     }
@@ -1285,7 +1403,7 @@ impl App {
     }
     pub fn spot_place(&self, h: Hot) -> Option<Pidl> {
         match h {
-            Hot::Tab(id) | Hot::Close(id) => self.tab(id).map(|t| t.place.borrow().clone()),
+            Hot::Tab(id) | Hot::Close(id) => self.tab(id).filter(|t| t.is_folder()).map(|t| t.place.borrow().clone()),
             Hot::Crumb(i) => self.crumbs.borrow().get(i).map(|c| c.pidl.clone()),
             _ => None,
         }
@@ -1295,6 +1413,14 @@ impl App {
 
     /// Handles a queued message before normal dispatch. Returns true if used.
     pub fn translate(&'static self, m: &MSG) -> bool {
+        if menu::is_open() {
+            return false;
+        }
+        if let Some(t) = self.current()
+            && !t.is_folder()
+        {
+            return self.translate_other(&t, m);
+        }
         unsafe {
             let class = class_of(m.hwnd);
             match m.message {
@@ -1352,6 +1478,36 @@ impl App {
             self.shortcut(k, ctrl, shift, alt) || self.view_accel(m)
         }
     }
+    /// Keys while a document or the settings page is in front: the editor
+    /// gets them first, then the window keeps its tab shortcuts.
+    fn translate_other(&'static self, t: &Rc<Tab>, m: &MSG) -> bool {
+        if let Some(d) = t.doc()
+            && d.translate(m)
+        {
+            return true;
+        }
+        if !matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            return false;
+        }
+        let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+        let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+        let k = VIRTUAL_KEY(m.wParam.0 as u16);
+        let ch = k.0 as u8 as char;
+        let tabs = match (ctrl, shift, alt) {
+            (true, false, false) => matches!(k, VK_TAB | VK_F4) || matches!(ch, '1'..='9' | 'W' | 'T' | 'N'),
+            (true, true, false) => k == VK_TAB || ch == 'T',
+            (false, false, false) => k == VK_F11,
+            _ => false,
+        };
+        if !tabs {
+            return false;
+        }
+        if t.prefs().is_some() && ctrl && !shift && matches!(ch, 'T' | 'N') {
+            // From settings, a new tab is a folder, as in a plain window.
+            return self.shortcut(k, ctrl, shift, alt);
+        }
+        self.shortcut(k, ctrl, shift, alt)
+    }
     fn view_accel(&self, m: &MSG) -> bool {
         let Some(b) = self.current().and_then(|t| t.browser()) else { return false };
         if m.hwnd == self.addr.get() || m.hwnd == self.search.get() {
@@ -1382,11 +1538,12 @@ impl App {
                     }
                 }
                 _ => match ch {
+                    'T' if self.current().is_some_and(|t| t.doc().is_some()) => self.open_doc(Spec::default(), true),
                     'T' => self.new_tab(),
                     'W' => self.close_tab(self.active.get()),
                     'N' => {
                         if let Some(t) = self.current() {
-                            session::spawn(&t.place.borrow().parsing());
+                            session::spawn(&if t.is_folder() { t.place.borrow().parsing() } else { session::home().map(|p| p.parsing()).unwrap_or_default() });
                         }
                     }
                     'L' => self.begin_edit(),
@@ -1467,7 +1624,8 @@ impl App {
         if maximized || p.showCmd == SW_SHOWMINIMIZED.0 as u32 || self.saved_placement.get().is_some() {
             rect = self.saved_placement.get().map_or(p.rcNormalPosition, |s| s.0.rcNormalPosition);
         }
-        let tabs = self.tabs.borrow();
+        let all = self.tabs.borrow();
+        let tabs: Vec<&Rc<Tab>> = all.iter().filter(|t| t.is_folder()).collect();
         session::save(&session::State {
             rect: Some(rect),
             maximized,
@@ -1479,6 +1637,21 @@ impl App {
     fn close(&'static self) {
         if self.closing.replace(true) {
             return;
+        }
+        // Documents: kept for the next session, or asked about and dropped.
+        let docs: Vec<Rc<Doc>> = self.tabs.borrow().iter().filter_map(|t| t.doc()).collect();
+        if cfg::is(cfg::STARTUP, "continue") {
+            docs.iter().for_each(|d| d.save_ghost());
+        } else {
+            for d in &docs {
+                if !d.confirm_close() {
+                    self.closing.set(false);
+                    return;
+                }
+            }
+            for d in &docs {
+                d.discard();
+            }
         }
         self.save();
         menu::dismiss();
@@ -1494,6 +1667,13 @@ impl App {
         let t = Theme::current();
         if t.dark != self.theme.get().dark {
             self.theme.set(t);
+            for d in doc::all() {
+                d.apply_settings();
+            }
+            for p in crate::prefs::all() {
+                p.apply_theme();
+            }
+            self.theme.set(t);
             t.apply_process();
             t.apply_window(self.hwnd());
             self.control_theme();
@@ -1503,6 +1683,163 @@ impl App {
             self.repaint();
         }
     }
+}
+
+impl App {
+    // ----- documents and settings -----
+
+    pub fn open_doc(&'static self, spec: Spec, front: bool) {
+        if let Some(p) = &spec.path {
+            // A file already open here is shown, not opened twice.
+            let open = self.tabs.borrow().iter().find(|t| t.doc().is_some_and(|d| d.path.borrow().as_ref().is_some_and(|q| same_file(q, p)))).map(|t| t.id);
+            if let Some(id) = open {
+                self.activate(id);
+                return;
+            }
+            if !doc::is_supported(p) && !doc::looks_like_text(p) && !doc::confirm_binary(self.hwnd(), p) {
+                return;
+            }
+        }
+        let id = self.next.replace(self.next.get() + 1);
+        let d = match Doc::new(self, id, spec) {
+            Ok(d) => d,
+            Err(e) => {
+                let m = HSTRING::from(e);
+                unsafe {
+                    MessageBoxW(Some(self.hwnd()), &m, w!("Oxide"), MB_OK | MB_ICONERROR);
+                }
+                return;
+            }
+        };
+        let Ok(place) = session::home() else { return };
+        let at = self.tabs.borrow().iter().position(|t| t.id == self.active.get()).map_or(0, |i| i + 1);
+        self.tabs.borrow_mut().insert(at, Rc::new(Tab::other(id, Kind::Doc(d.clone()), place)));
+        d.save_ghost();
+        if front {
+            self.activate(id);
+        }
+        self.repaint();
+    }
+    pub fn open_dialog(&'static self) {
+        for p in doc::ask_open(self.hwnd()) {
+            self.open_doc(Spec { path: Some(p), ..Default::default() }, true);
+        }
+    }
+    pub fn open_settings(&'static self, s: Section) {
+        let found = self.tabs.borrow().iter().find(|t| t.prefs().is_some()).cloned();
+        if let Some(t) = found {
+            if let Some(p) = t.prefs() {
+                p.select(s);
+            }
+            self.activate(t.id);
+            return;
+        }
+        let Ok(place) = session::home() else { return };
+        let id = self.next.replace(self.next.get() + 1);
+        let at = self.tabs.borrow().iter().position(|t| t.id == self.active.get()).map_or(0, |i| i + 1);
+        self.tabs.borrow_mut().insert(at, Rc::new(Tab::other(id, Kind::Settings(Prefs::new(self, id, s)), place)));
+        self.activate(id);
+    }
+    pub fn save_all_docs(&'static self) {
+        for d in self.tabs.borrow().clone().iter().filter_map(|t| t.doc()) {
+            if d.dirty() && !d.save() {
+                break;
+            }
+        }
+    }
+    pub fn close_window(&self) {
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    pub fn activate_tab(&'static self, id: u32) {
+        if self.active.get() != id {
+            self.activate(id);
+        }
+    }
+    /// A document's name, file or unsaved state changed.
+    pub fn doc_changed(&'static self, id: u32) {
+        if let Some(t) = self.tab(id)
+            && let Some(d) = t.doc()
+        {
+            *t.title.borrow_mut() = d.title();
+            if t.icon.borrow().is_none()
+                && let Some(p) = d.path.borrow().as_ref()
+            {
+                *t.icon.borrow_mut() = Pidl::parse(&p.to_string_lossy()).ok().and_then(|p| p.small_icon()).map(Rc::new);
+            }
+            if id == self.active.get() {
+                self.place_changed();
+            }
+        }
+        self.repaint();
+    }
+    pub fn doc_focused(&self, _id: u32) {
+        menu::dismiss();
+    }
+    pub fn show_tip(&self, tip: &str) {
+        self.set_tip(tip);
+    }
+    pub fn ui_font(&self) -> HFONT {
+        self.font.get()
+    }
+    pub fn field_brush(&self) -> HBRUSH {
+        self.field_brush.get()
+    }
+    /// After "Reset folders" or "Restore defaults": folder tabs start afresh.
+    pub fn reload_folders(&'static self) {
+        for t in self.tabs.borrow().clone().iter().filter(|t| t.is_folder()) {
+            t.destroy();
+        }
+        self.activate(self.active.get());
+    }
+    /// Some setting changed, in this window or another.
+    fn settings_changed(&'static self) {
+        cfg::reload();
+        let dark = self.theme.get().dark;
+        self.theme_changed();
+        if self.theme.get().dark == dark {
+            for d in doc::all() {
+                d.apply_settings();
+            }
+            for p in crate::prefs::all() {
+                p.refresh();
+            }
+        }
+        for t in self.tabs.borrow().iter().filter(|t| t.is_folder()) {
+            t.apply_flags();
+            t.view_command(cmd::REFRESH);
+        }
+        self.place_changed();
+        self.repaint();
+    }
+    fn open_incoming(&'static self) {
+        let paths = std::mem::take(&mut *self.incoming.borrow_mut());
+        for p in paths {
+            if p.is_dir() {
+                if let Ok(pidl) = Pidl::parse(&p.to_string_lossy()) {
+                    self.open_tab(pidl, true);
+                }
+            } else {
+                self.open_doc(Spec { path: Some(p), ..Default::default() }, true);
+            }
+        }
+        unsafe {
+            let h = self.hwnd();
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
+
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(x, y)| x == y)
+}
+
+thread_local! {
+    static SETTINGS_MSG: u32 = cfg::changed_message();
 }
 
 fn addr_rect(w: f32) -> R {
@@ -1775,6 +2112,7 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
                             t.sync_tree();
                         }
                     }
+                    T_ASSOC => assoc::check_after_update(h),
                     _ => return None,
                 }
             }
@@ -1805,8 +2143,22 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
                 }
             }
             WM_GETOBJECT => return uia::get_object(h, w, l, false),
+            WM_COPYDATA => {
+                // Another Oxide process hands over files; open them after it returns.
+                let Some(paths) = assoc::received(l) else { return None };
+                a.incoming.borrow_mut().extend(paths);
+                let _ = PostMessageW(Some(h), WM_OPEN_DOCS, WPARAM(0), LPARAM(0));
+                return Some(LRESULT(1));
+            }
+            WM_OPEN_DOCS => a.open_incoming(),
+            m if m == SETTINGS_MSG.with(|s| *s) => a.settings_changed(),
             WM_CLOSE => a.close(),
-            WM_ENDSESSION if w.0 != 0 => a.save(),
+            WM_ENDSESSION if w.0 != 0 => {
+                a.save();
+                for d in doc::all() {
+                    d.save_ghost();
+                }
+            }
             WM_DESTROY => PostQuitMessage(0),
             _ => return None,
         }
