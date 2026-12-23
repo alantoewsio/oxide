@@ -235,7 +235,8 @@ impl App {
                 lpfnWndProc: Some(wndproc),
                 hInstance: inst.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hIcon: app_icon(),
+                hIcon: app_icon(SM_CXICON),
+                hIconSm: app_icon(SM_CXSMICON),
                 lpszClassName: w!("OxideWindow"),
                 ..Default::default()
             };
@@ -1545,12 +1546,13 @@ fn class_of(h: HWND) -> String {
     let n = unsafe { GetClassNameW(h, &mut b) } as usize;
     String::from_utf16_lossy(&b[..n])
 }
-fn app_icon() -> HICON {
-    let mut h = HICON::default();
+/// The program's own icon (see build.rs) at the size of a system metric.
+fn app_icon(metric: SYSTEM_METRICS_INDEX) -> HICON {
     unsafe {
-        let _ = SHDefExtractIconW(w!("imageres.dll"), -3, 0, Some(&mut h), None, 32);
+        let n = GetSystemMetrics(metric);
+        let Ok(inst) = GetModuleHandleW(None) else { return HICON::default() };
+        LoadImageW(Some(inst.into()), PCWSTR(1 as _), IMAGE_ICON, n, n, LR_DEFAULTCOLOR).map_or(HICON::default(), |h| HICON(h.0))
     }
-    h
 }
 
 /// What the accessibility tree reports for the main window.

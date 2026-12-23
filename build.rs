@@ -11,5 +11,13 @@ fn main() {
                 .supported_os(Windows10..=Windows10),
         )
         .expect("embed manifest");
+        println!("cargo:rerun-if-changed=assets/oxide.ico");
+        // The first icon in the file is the one Windows shows for the program.
+        winresource::WindowsResource::new()
+            .set_icon_with_id("assets/oxide.ico", "1")
+            .set("ProductName", "Oxide")
+            .set("FileDescription", "Oxide")
+            .compile()
+            .expect("embed icon");
     }
 }
