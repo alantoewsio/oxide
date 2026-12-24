@@ -10,6 +10,21 @@ cargo run --release -- "C:\Windows"
 cargo run --release -- --terminal "C:\Windows"
 ```
 
+## Installer
+
+```powershell
+.\installer\build.ps1
+```
+
+builds the release and `target\installer\oxide-<version>-setup.exe` with
+[Inno Setup 6](https://jrsoftware.org/isinfo.php). It installs for the
+current user, without administrator rights, in `%LOCALAPPDATA%\Programs\Oxide`
+with a Start menu entry. The C runtime is linked in (`.cargo/config.toml`),
+so nothing else is needed. `installer/notices.py` writes the licences of
+everything built into `oxide.exe` to `THIRD-PARTY-NOTICES.txt`, which is
+installed beside it. Uninstalling also removes Oxide's file type
+registration.
+
 ## How it works
 
 Oxide hosts the shell's own file view (`IExplorerBrowser`): the file list,
