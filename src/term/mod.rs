@@ -4,6 +4,7 @@
 pub mod config;
 pub mod json;
 pub mod keys;
+pub mod page;
 pub mod pwsh;
 
 use crate::window::App;

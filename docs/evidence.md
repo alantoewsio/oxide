@@ -71,6 +71,38 @@ the accessibility tree and screenshots of a running Explorer window.
 - The navigation pane highlights only the exact folder, not the drive it is on.
 - Oxide does not register itself as the default handler for folders.
 
+## The editor and settings page
+
+Studied in the Windows text editor 11.2609.11.0 and the Folder Options dialog,
+through UI Automation (REA `observe_native_ui`/`capture_native_ui_scenario`)
+and the editor's package manifest. Only behaviour and layout were copied: no
+names, icons or assets.
+
+- Editor: tab strip with "Add New Tab"; a File, Edit, View menu row; a
+  Markdown toolbar (Headings, Lists, Bold Ctrl+B, Italic Ctrl+I,
+  Strikethrough Ctrl+Shift+X, Link Ctrl+K, Table, Clear formatting
+  Ctrl+Space); a status bar with line and column, characters, file kind, zoom,
+  line endings and encoding.
+- Settings page sections: Appearance (App theme), Text formatting (Font,
+  Word wrap, Formatting), Opening files (where files open, what happens at
+  start, recent files), Spelling (per-type spell check, Autocorrect), About.
+  The vendor's AI "Writing tools" section is left out; a "Web search" section
+  and a "Default app" entry take its place.
+- Folder Options: General, View (21 Files and folders entries, 6 Navigation
+  pane entries) and Search pages, mirrored in File browsing.
+- The vendor's editor reaches Explorer's compact context menu through a
+  packaged `IExplorerCommand` (`desktop4:FileExplorerContextMenus`). Oxide is
+  not packaged, so its "New Tab" verb is a classic static verb with
+  `Position=Top`. `SHAssocEnumHandlers` showed that a second ProgID with the
+  same executable does not add a second "Open with" entry.
+
+### Known differences from the vendor's editor
+
+- Markdown's formatted view styles the text in place and hides markers except
+  on the caret's line; it is not a separate rendered view.
+- No AI features, no account, no "What's new".
+- Printing prints plain text.
+
 ## Known differences from Windows Terminal
 
 - No split panes, search (Ctrl+Shift+F), command palette, themes or

@@ -1,9 +1,11 @@
 //! One tab: Explorer's own file view and navigation pane, hosted through the
 //! documented IExplorerBrowser API, plus Oxide's navigation history.
+use crate::doc::Doc;
 use crate::gfx::Image;
-use crate::settings::{Page, Pg};
+use crate::settings::{self as cfg};
 use crate::shell::*;
-use crate::term::{Spec, Terminal};
+use crate::term::page::{Page, Pg};
+use crate::term::{Spec as TermSpec, Terminal};
 use crate::theme::Theme;
 use crate::window::App;
 use std::cell::{Cell, RefCell};
@@ -67,50 +69,33 @@ impl<T> History<T> {
     }
 }
 
-/// What a tab shows.
-#[derive(Clone, Debug, PartialEq)]
+/// What a tab shows: a folder (Explorer's view), a document, a terminal or
+/// the settings.
 pub enum Kind {
-    Files,
-    Terminal(Spec),
-    Settings(Pg),
+    Folder,
+    Doc(Rc<Doc>),
+    Terminal(Lazy<TermSpec, Terminal>),
+    Settings(Lazy<Pg, Page>),
 }
 
-/// Where a new tab opens: a folder, a terminal, or the settings.
-pub enum Place {
-    Files(Pidl),
-    Other(Kind),
+/// A window made when its tab is first shown: what to open, and once open,
+/// the window. Restored terminals start no shell until they are looked at.
+pub struct Lazy<S, T> {
+    pub start: S,
+    open: RefCell<Option<Rc<T>>>,
 }
-impl Place {
-    /// Reads a saved tab or a command-line argument.
-    pub fn parse(s: &str) -> Option<Place> {
-        if let Some(spec) = Spec::parse(s) {
-            return Some(Place::Other(Kind::Terminal(spec)));
-        }
-        if let Some(rest) = s.strip_prefix("oxide:settings") {
-            return Some(Place::Other(Kind::Settings(Pg::parse(rest.trim_start_matches('|')))));
-        }
-        Pidl::parse(&clean_address(s)).ok().map(Place::Files)
+impl<S, T> Lazy<S, T> {
+    pub fn new(start: S) -> Lazy<S, T> {
+        Lazy { start, open: RefCell::new(None) }
     }
-}
-
-/// The window of a tab that is not a file view.
-pub enum Pane {
-    Term(Rc<Terminal>),
-    Settings(Rc<Page>),
-}
-impl Pane {
-    pub fn hwnd(&self) -> HWND {
-        match self {
-            Pane::Term(t) => t.hwnd(),
-            Pane::Settings(p) => p.hwnd(),
-        }
+    pub fn get(&self) -> Option<Rc<T>> {
+        self.open.borrow().clone()
     }
 }
 
 pub struct Tab {
     pub id: u32,
-    pub kind: RefCell<Kind>,
-    pub pane: RefCell<Option<Pane>>,
+    pub kind: Kind,
     browser: RefCell<Option<IExplorerBrowser>>,
     cookie: Cell<u32>,
     /// Where the tab is, or where it will open once first shown.
@@ -126,25 +111,12 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(id: u32, place: Place) -> Tab {
-        let (place, kind) = match place {
-            Place::Files(p) => (p, Kind::Files),
-            Place::Other(k) => {
-                let p = Pidl::parse(THIS_PC).or_else(|_| Pidl::parse(HOME)).expect("This PC");
-                (p, k)
-            }
-        };
-        let (title, icon) = match &kind {
-            Kind::Files => (place.title(), place.small_icon().map(Rc::new)),
-            Kind::Terminal(s) => (s.title.clone().unwrap_or_else(|| "Terminal".into()), crate::window::terminal_icon()),
-            Kind::Settings(_) => ("Settings".into(), None),
-        };
+    pub fn new(id: u32, place: Pidl) -> Tab {
         Tab {
             id,
-            kind: RefCell::new(kind),
-            pane: RefCell::new(None),
-            title: RefCell::new(title),
-            icon: RefCell::new(icon),
+            kind: Kind::Folder,
+            title: RefCell::new(place.title()),
+            icon: RefCell::new(place.small_icon().map(Rc::new)),
             browser: RefCell::new(None),
             cookie: Cell::new(0),
             place: RefCell::new(place),
@@ -155,67 +127,91 @@ impl Tab {
         }
     }
 
-    pub fn browser(&self) -> Option<IExplorerBrowser> {
-        self.browser.borrow().clone()
+    /// A document, terminal or settings tab. `place` is only a stand-in there.
+    pub fn other(id: u32, kind: Kind, place: Pidl) -> Tab {
+        let title = match &kind {
+            Kind::Doc(d) => d.title(),
+            Kind::Terminal(l) => l.start.title.clone().unwrap_or_else(|| "Terminal".into()),
+            Kind::Settings(_) => "Settings".to_string(),
+            Kind::Folder => place.title(),
+        };
+        let icon = match &kind {
+            Kind::Doc(d) => d.path.borrow().as_ref().and_then(|p| Pidl::parse(&p.to_string_lossy()).ok()).and_then(|p| p.small_icon()).map(Rc::new),
+            Kind::Terminal(_) => crate::window::terminal_icon(),
+            _ => None,
+        };
+        Tab { kind, title: RefCell::new(title), icon: RefCell::new(icon), ..Tab::new(id, place) }
     }
-    pub fn is_files(&self) -> bool {
-        matches!(*self.kind.borrow(), Kind::Files)
+    pub fn is_folder(&self) -> bool {
+        matches!(self.kind, Kind::Folder)
+    }
+    pub fn doc(&self) -> Option<Rc<Doc>> {
+        if let Kind::Doc(d) = &self.kind { Some(d.clone()) } else { None }
     }
     pub fn terminal(&self) -> Option<Rc<Terminal>> {
-        match &*self.pane.borrow() {
-            Some(Pane::Term(t)) => Some(t.clone()),
-            _ => None,
-        }
+        if let Kind::Terminal(l) = &self.kind { l.get() } else { None }
     }
     pub fn page(&self) -> Option<Rc<Page>> {
-        match &*self.pane.borrow() {
-            Some(Pane::Settings(p)) => Some(p.clone()),
+        if let Kind::Settings(l) = &self.kind { l.get() } else { None }
+    }
+    /// The window of a terminal or settings tab, once it is open.
+    fn pane(&self) -> Option<HWND> {
+        match &self.kind {
+            Kind::Terminal(l) => l.get().map(|t| t.hwnd()),
+            Kind::Settings(l) => l.get().map(|p| p.hwnd()),
             _ => None,
         }
     }
-    /// How the tab is saved with the session; None for one that isn't kept,
-    /// such as a terminal running an installer.
+    /// How the tab is saved with the session: None for documents, which are
+    /// kept apart, and for a terminal that isn't kept, such as one running
+    /// an installer.
     pub fn session(&self) -> Option<String> {
-        match &*self.kind.borrow() {
-            Kind::Files => Some(self.search.borrow().as_ref().map_or_else(|| self.place.borrow().parsing(), |s| s.0.parsing())),
-            Kind::Terminal(s) => s.session(),
-            Kind::Settings(pg) => Some(self.page().map_or_else(|| Page::session_of(pg), |p| p.session())),
+        match &self.kind {
+            Kind::Folder => Some(self.search.borrow().as_ref().map_or_else(|| self.place.borrow().parsing(), |s| s.0.parsing())),
+            Kind::Doc(_) => None,
+            Kind::Terminal(l) => l.start.session(),
+            Kind::Settings(l) => Some(l.get().map_or_else(|| Page::session_of(&l.start), |p| p.session())),
         }
     }
-    /// A tab that opens the same thing.
-    pub fn place_again(&self) -> Place {
-        match &*self.kind.borrow() {
-            Kind::Files => Place::Files(self.place.borrow().clone()),
-            k => Place::Other(k.clone()),
-        }
+
+    pub fn browser(&self) -> Option<IExplorerBrowser> {
+        self.browser.borrow().clone()
     }
 
     /// Creates the browser on first use, so restored tabs cost nothing.
     pub fn ensure(&self, app: &'static App, rc: RECT) -> Result<()> {
-        if self.browser.borrow().is_some() || self.pane.borrow().is_some() {
-            return Ok(());
+        match &self.kind {
+            Kind::Doc(d) => return d.ensure(rc),
+            Kind::Terminal(l) => {
+                if l.get().is_none() {
+                    let t = Terminal::open(app, self.id, l.start.clone(), app.hwnd(), rc)?;
+                    *self.title.borrow_mut() = t.title();
+                    *l.open.borrow_mut() = Some(t);
+                }
+                return Ok(());
+            }
+            Kind::Settings(l) => {
+                if l.get().is_none() {
+                    *l.open.borrow_mut() = Some(Page::open(app, l.start.clone(), app.hwnd(), rc)?);
+                }
+                return Ok(());
+            }
+            Kind::Folder => {}
         }
-        let kind = self.kind.borrow().clone();
-        match kind {
-            Kind::Files => {}
-            Kind::Terminal(spec) => {
-                let t = Terminal::open(app, self.id, spec, app.hwnd(), rc)?;
-                *self.title.borrow_mut() = t.title();
-                *self.pane.borrow_mut() = Some(Pane::Term(t));
-                return Ok(());
-            }
-            Kind::Settings(pg) => {
-                let p = Page::open(app, pg, app.hwnd(), rc)?;
-                *self.pane.borrow_mut() = Some(Pane::Settings(p));
-                return Ok(());
-            }
+        if self.browser.borrow().is_some() {
+            return Ok(());
         }
         unsafe {
             let b: IExplorerBrowser = CoCreateInstance(&ExplorerBrowser, None, CLSCTX_INPROC_SERVER)?;
             let host: IServiceProvider = Host(Sta::new(HostState { app, id: self.id })).into();
             IUnknown_SetSite(&b, &host)?;
             b.SetOptions(EBO_SHOWFRAMES | EBO_NOTRAVELLOG | EBO_NOBORDER)?;
-            b.SetPropertyBag(w!("Oxide"))?;
+            // "Reset folders" moves to a fresh bag; Explorer's own stays untouched.
+            let bag = match cfg::get(cfg::BAG).as_str() {
+                "0" | "" => "Oxide".to_string(),
+                n => format!("Oxide.{n}"),
+            };
+            b.SetPropertyBag(&HSTRING::from(bag))?;
             let fs = FOLDERSETTINGS {
                 ViewMode: FVM_DETAILS.0 as u32,
                 fFlags: (FWF_SHOWSELALWAYS.0 | FWF_AUTOARRANGE.0) as u32,
@@ -230,10 +226,21 @@ impl Tab {
 
     /// Drops the browser; `ensure` builds a new one at the same place.
     pub fn destroy(&self) {
-        match self.pane.borrow_mut().take() {
-            Some(Pane::Term(t)) => t.destroy(),
-            Some(Pane::Settings(p)) => p.destroy(),
-            None => {}
+        match &self.kind {
+            Kind::Doc(d) => return d.destroy(),
+            Kind::Terminal(l) => {
+                if let Some(t) = l.open.borrow_mut().take() {
+                    t.destroy();
+                }
+                return;
+            }
+            Kind::Settings(l) => {
+                if let Some(p) = l.open.borrow_mut().take() {
+                    p.destroy();
+                }
+                return;
+            }
+            Kind::Folder => {}
         }
         let b = self.browser.borrow_mut().take();
         self.view.set(HWND::default());
@@ -257,10 +264,17 @@ impl Tab {
     }
 
     pub fn set_rect(&self, rc: RECT) {
-        if let Some(p) = &*self.pane.borrow() {
-            unsafe {
-                let _ = MoveWindow(p.hwnd(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, true);
+        match &self.kind {
+            Kind::Doc(d) => return d.set_rect(rc),
+            Kind::Terminal(_) | Kind::Settings(_) => {
+                if let Some(h) = self.pane() {
+                    unsafe {
+                        let _ = MoveWindow(h, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, true);
+                    }
+                }
+                return;
             }
+            Kind::Folder => {}
         }
         if let Some(b) = self.browser() {
             unsafe {
@@ -270,12 +284,16 @@ impl Tab {
     }
 
     pub fn window(&self) -> Option<HWND> {
-        if let Some(p) = &*self.pane.borrow() {
-            return Some(p.hwnd());
+        if let Some(h) = self.pane() {
+            return Some(h);
         }
         unsafe { self.browser()?.cast::<IOleWindow>().ok()?.GetWindow().ok() }
     }
     pub fn show(&self, on: bool) {
+        match &self.kind {
+            Kind::Doc(d) => return d.show(on),
+            Kind::Terminal(_) | Kind::Settings(_) | Kind::Folder => {}
+        }
         if let Some(h) = self.window() {
             unsafe {
                 let _ = ShowWindow(h, if on { SW_SHOW } else { SW_HIDE });
@@ -290,11 +308,17 @@ impl Tab {
         self.shell_view()?.cast().ok()
     }
     pub fn focus_view(&self) {
-        if let Some(p) = &*self.pane.borrow() {
-            unsafe {
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(p.hwnd()));
+        match &self.kind {
+            Kind::Doc(d) => return d.focus(),
+            Kind::Terminal(_) | Kind::Settings(_) => {
+                if let Some(h) = self.pane() {
+                    unsafe {
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(h));
+                    }
+                }
+                return;
             }
-            return;
+            Kind::Folder => {}
         }
         if let Some(v) = self.shell_view()
             && unsafe { v.GetWindow() }.is_ok_and(|h| h == self.view.get() && unsafe { IsWindow(Some(h)) }.as_bool())
@@ -347,6 +371,23 @@ impl Tab {
             let n = text.iter().position(|c| *c == 0).unwrap_or(0);
             if String::from_utf16_lossy(&text[..n]) != *self.title.borrow() {
                 SendMessageW(tree, TVM_SELECTITEM, Some(WPARAM(TVGN_CARET as usize)), Some(LPARAM(0)));
+            }
+        }
+    }
+
+    /// Single-click opening and check boxes, from Oxide's File browsing settings.
+    pub fn apply_flags(&self) {
+        if let Some(v) = self.folder_view() {
+            let mut on = 0;
+            if cfg::is("browse.click", "single") {
+                on |= FWF_SINGLECLICKACTIVATE.0;
+            }
+            if cfg::on("view.checkboxes") {
+                on |= FWF_CHECKSELECT.0;
+            }
+            let mask = (FWF_SINGLECLICKACTIVATE.0 | FWF_CHECKSELECT.0) as u32;
+            unsafe {
+                let _ = v.SetCurrentFolderFlags(mask, on as u32);
             }
         }
     }
@@ -431,7 +472,33 @@ impl IExplorerPaneVisibility_Impl for Host_Impl {
 }
 
 impl ICommDlgBrowser_Impl for Host_Impl {
-    fn OnDefaultCommand(&self, _: Ref<IShellView>) -> Result<()> {
+    /// Text files open in an editor tab; folders open in a window of their
+    /// own when File browsing asks for that. Everything else: as Explorer does.
+    fn OnDefaultCommand(&self, v: Ref<IShellView>) -> Result<()> {
+        let Some(v) = v.as_ref() else { return Err(S_FALSE_ERR.into()) };
+        let items: Vec<IShellItem> = unsafe {
+            let Ok(fv) = v.cast::<IFolderView2>() else { return Err(S_FALSE_ERR.into()) };
+            let Ok(a) = fv.GetSelection(false) else { return Err(S_FALSE_ERR.into()) };
+            (0..a.GetCount().unwrap_or(0).min(64)).filter_map(|i| a.GetItemAt(i).ok()).collect()
+        };
+        if items.is_empty() {
+            return Err(S_FALSE_ERR.into());
+        }
+        let paths: Vec<std::path::PathBuf> = items
+            .iter()
+            .filter(|i| !crate::context::is_folder(i))
+            .filter_map(|i| unsafe { i.GetDisplayName(SIGDN_FILESYSPATH).ok() }.map(take).map(std::path::PathBuf::from))
+            .collect();
+        if paths.len() == items.len() && paths.iter().all(|p| crate::doc::is_supported(p)) {
+            for p in paths {
+                self.app.open_doc(crate::doc::Spec { path: Some(p), ..Default::default() }, true);
+            }
+            return Ok(());
+        }
+        if items.len() == 1 && cfg::is("browse.window", "new") && crate::context::is_folder(&items[0]) && let Some(p) = Pidl::of(&items[0]) {
+            crate::session::spawn(&p.parsing());
+            return Ok(());
+        }
         Err(S_FALSE_ERR.into())
     }
     fn OnStateChange(&self, _: Ref<IShellView>, change: u32) -> Result<()> {
@@ -440,8 +507,30 @@ impl ICommDlgBrowser_Impl for Host_Impl {
         }
         Ok(())
     }
-    fn IncludeObject(&self, _: Ref<IShellView>, _: *const ITEMIDLIST) -> Result<()> {
-        Ok(())
+    /// Hidden and protected files, by Oxide's File browsing settings only.
+    fn IncludeObject(&self, v: Ref<IShellView>, child: *const ITEMIDLIST) -> Result<()> {
+        let show_hidden = cfg::is("view.hidden", "show");
+        let show_protected = show_hidden && !cfg::on("view.hideprotected");
+        if show_protected || child.is_null() {
+            return Ok(());
+        }
+        let Some(v) = v.as_ref() else { return Ok(()) };
+        unsafe {
+            let Ok(fv) = v.cast::<IFolderView>() else { return Ok(()) };
+            let Ok(folder) = fv.GetFolder::<IShellFolder>() else { return Ok(()) };
+            let mut fd = windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW::default();
+            let have = SHGetDataFromIDListW(&folder, child, SHGDFIL_FINDDATA, &mut fd as *mut _ as _, size_of_val(&fd) as i32).is_ok();
+            let (hidden, system) = if have {
+                (fd.dwFileAttributes & 2 != 0, fd.dwFileAttributes & 4 != 0)
+            } else {
+                let mut a = windows::Win32::System::SystemServices::SFGAO_HIDDEN.0;
+                let list = [child];
+                let _ = folder.GetAttributesOf(&list, &mut a);
+                (a & windows::Win32::System::SystemServices::SFGAO_HIDDEN.0 != 0, false)
+            };
+            let drop = if show_hidden { hidden && system } else { hidden };
+            if drop { Err(S_FALSE_ERR.into()) } else { Ok(()) }
+        }
     }
 }
 impl ICommDlgBrowser2_Impl for Host_Impl {
@@ -451,8 +540,9 @@ impl ICommDlgBrowser2_Impl for Host_Impl {
     fn GetDefaultMenuText(&self, _: Ref<IShellView>, _: PWSTR, _: i32) -> Result<()> {
         Err(S_FALSE_ERR.into())
     }
+    /// Asks for every file, so Oxide's own hidden-files setting decides.
     fn GetViewFlags(&self) -> Result<u32> {
-        Ok(0)
+        Ok(if cfg::is("view.hidden", "show") { CDB2GVF_SHOWALLFILES } else { 0 })
     }
 }
 impl ICommDlgBrowser3_Impl for Host_Impl {
