@@ -1,0 +1,4 @@
+# The C runtime is linked in, so Oxide runs without the Visual C++
+# Redistributable (the installer ships oxide.exe alone).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
