@@ -476,19 +476,6 @@ pub fn show_items(a: &'static App) -> Vec<Item> {
     ]
 }
 
-pub fn shows_extensions() -> bool {
-    setting(SSF_SHOWEXTENSIONS.0)
-}
-pub fn toggle_extensions(a: &'static App) {
-    toggle_setting(a, SSF_SHOWEXTENSIONS.0)
-}
-pub fn shows_hidden() -> bool {
-    setting(SSF_SHOWALLOBJECTS.0)
-}
-pub fn toggle_hidden(a: &'static App) {
-    toggle_setting(a, SSF_SHOWALLOBJECTS.0)
-}
-
 fn open_with(a: &'static App, t: &Rc<Tab>, ext: &str) -> Vec<Item> {
     let mut out = vec![];
     unsafe {
@@ -688,6 +675,15 @@ fn selection_menu(a: &'static App, t: &Rc<Tab>, sel: &[IShellItem], at: Attribut
         let (p, q) = (first.clone(), first.clone());
         v.push(Item::new("Open in new tab", '\u{E8A7}', move || a.open_tab(p.clone(), true)));
         v.push(Item::new("Open in new window", '\u{E78B}', move || session::spawn(&q.parsing())));
+    }
+    if !folder && !container && ext != ".lnk" && sel.iter().take(64).all(|i| !is_folder(i)) {
+        // Any file can be opened in Oxide's editor; binary files are asked about.
+        let paths: Vec<std::path::PathBuf> = items.iter().filter_map(|p| p.path()).map(std::path::PathBuf::from).collect();
+        v.push(Item::new("Open in new tab", '\u{E8A7}', move || {
+            for p in &paths {
+                a.open_doc(crate::doc::Spec { path: Some(p.clone()), ..Default::default() }, true);
+            }
+        }));
     }
     if ext == ".lnk" && one {
         v.push(Item::new("Open file location", '\u{E838}', verb("opencontaining")));
