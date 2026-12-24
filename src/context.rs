@@ -476,6 +476,19 @@ pub fn show_items(a: &'static App) -> Vec<Item> {
     ]
 }
 
+pub fn shows_extensions() -> bool {
+    setting(SSF_SHOWEXTENSIONS.0)
+}
+pub fn toggle_extensions(a: &'static App) {
+    toggle_setting(a, SSF_SHOWEXTENSIONS.0)
+}
+pub fn shows_hidden() -> bool {
+    setting(SSF_SHOWALLOBJECTS.0)
+}
+pub fn toggle_hidden(a: &'static App) {
+    toggle_setting(a, SSF_SHOWALLOBJECTS.0)
+}
+
 fn open_with(a: &'static App, t: &Rc<Tab>, ext: &str) -> Vec<Item> {
     let mut out = vec![];
     unsafe {
@@ -732,13 +745,17 @@ fn selection_menu(a: &'static App, t: &Rc<Tab>, sel: &[IShellItem], at: Attribut
         _ if same_type => vec!["*", &ext],
         _ => vec!["*"],
     };
+    if one && folder && !path.is_empty() {
+        open_in_terminal(path.clone(), tx);
+    }
     packaged(&kinds, &items, tx);
     Menu { top, items: v, ..Default::default() }
 }
 
 /// Queries every packaged extension registered for these item types.
 fn packaged(kinds: &[&str], items: &[Pidl], tx: &std::sync::mpsc::Sender<LateItem>) {
-    let mut seen = vec![];
+    // Windows Terminal's "Open in Terminal" is replaced by Oxide's own.
+    let mut seen = vec![WT_OPEN_HERE];
     for v in verbs().iter().filter(|v| kinds.contains(&v.item_type.as_str())) {
         if !seen.contains(&v.clsid) {
             seen.push(v.clsid);
@@ -746,6 +763,27 @@ fn packaged(kinds: &[&str], items: &[Pidl], tx: &std::sync::mpsc::Sender<LateIte
             ext::query(c, items.to_vec(), EXT, seen.len() as u32, None, tx);
         }
     }
+}
+
+/// Windows Terminal's OpenTerminalHere verb (its AppxManifest.xml).
+const WT_OPEN_HERE: GUID = GUID::from_u128(0x9f156763_7844_4dc4_b2b1_901f640f5155);
+
+/// "Open in Terminal": a terminal tab in this folder. It goes with the
+/// extension entries, where Explorer shows Windows Terminal's.
+fn open_in_terminal(dir: String, tx: &std::sync::mpsc::Sender<LateItem>) {
+    let _ = tx.send(Box::new(move || {
+        let mut it = Item::new("Open in Terminal", '\u{E756}', move || {
+            if let Some(a) = crate::window::app() {
+                a.open_terminal(crate::term::Spec { dir: Some(dir.clone()), ..Default::default() }, true);
+            }
+        });
+        if let Some(i) = crate::window::terminal_icon() {
+            it.icon = menu::Icon::Image(i);
+        }
+        it.tag = EXT;
+        it.seq = 0;
+        it
+    }));
 }
 
 fn folder_menu(a: &'static App, t: &Rc<Tab>, tx: &std::sync::mpsc::Sender<LateItem>) -> Menu {
@@ -767,6 +805,9 @@ fn folder_menu(a: &'static App, t: &Rc<Tab>, tx: &std::sync::mpsc::Sender<LateIt
     if on_disk {
         let n = t.clone();
         items.push(Item::submenu("New", '\u{E710}', move || new_items(a, &n)));
+        if let Some(d) = here.path() {
+            open_in_terminal(d, tx);
+        }
         packaged(&[r"directory\background"], &[here], tx);
     }
     if in_bin(t) {

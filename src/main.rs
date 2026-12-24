@@ -8,13 +8,15 @@ mod gfx;
 mod menu;
 mod search;
 mod session;
+mod settings;
 mod shell;
 mod tab;
+mod term;
 mod theme;
 mod uia;
 mod window;
 
-use shell::Pidl;
+use tab::{Kind, Place};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::Shell::{SHCreateThreadRef, SHSetThreadRef, SetCurrentProcessExplicitAppUserModelID};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -30,6 +32,27 @@ fn main() {
         }
         std::process::exit(1);
     }
+}
+
+/// Folders to open, `oxide:terminal|profile|folder`, `oxide:settings`, or
+/// `--terminal [folder]` for a terminal with the default profile.
+fn places(args: &[String]) -> Vec<Place> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--terminal" {
+            let dir = args.get(i + 1).filter(|d| !d.starts_with("--")).cloned();
+            i += dir.is_some() as usize;
+            out.push(Place::Other(Kind::Terminal(term::Spec { dir, ..Default::default() })));
+        } else if !a.starts_with("--")
+            && let Some(p) = Place::parse(a)
+        {
+            out.push(p);
+        }
+        i += 1;
+    }
+    out
 }
 
 fn start() -> Result<()> {
@@ -54,13 +77,15 @@ fn start() -> Result<()> {
 
         let state = session::load();
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let mut places: Vec<Pidl> = args.iter().filter_map(|a| Pidl::parse(&shell::clean_address(a)).ok()).collect();
+        // Terminal profiles and Windows Terminal's settings are read early.
+        term::config::preload();
+        let mut places = places(&args);
         let restore = places.is_empty() && args.iter().any(|a| a == "--restore");
         if restore {
-            places = state.tabs.iter().filter_map(|t| Pidl::parse(t).ok()).collect();
+            places = state.tabs.iter().filter_map(|t| Place::parse(t)).collect();
         }
         if places.is_empty() {
-            places.push(session::home()?);
+            places.push(Place::Files(session::home()?));
         }
         let active = if restore { state.active.min(places.len() - 1) } else { 0 };
         let app = window::App::start(places, active, &state)?;

@@ -1,7 +1,9 @@
 //! One tab: Explorer's own file view and navigation pane, hosted through the
 //! documented IExplorerBrowser API, plus Oxide's navigation history.
 use crate::gfx::Image;
+use crate::settings::{Page, Pg};
 use crate::shell::*;
+use crate::term::{Spec, Terminal};
 use crate::theme::Theme;
 use crate::window::App;
 use std::cell::{Cell, RefCell};
@@ -65,8 +67,50 @@ impl<T> History<T> {
     }
 }
 
+/// What a tab shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Files,
+    Terminal(Spec),
+    Settings(Pg),
+}
+
+/// Where a new tab opens: a folder, a terminal, or the settings.
+pub enum Place {
+    Files(Pidl),
+    Other(Kind),
+}
+impl Place {
+    /// Reads a saved tab or a command-line argument.
+    pub fn parse(s: &str) -> Option<Place> {
+        if let Some(spec) = Spec::parse(s) {
+            return Some(Place::Other(Kind::Terminal(spec)));
+        }
+        if let Some(rest) = s.strip_prefix("oxide:settings") {
+            return Some(Place::Other(Kind::Settings(Pg::parse(rest.trim_start_matches('|')))));
+        }
+        Pidl::parse(&clean_address(s)).ok().map(Place::Files)
+    }
+}
+
+/// The window of a tab that is not a file view.
+pub enum Pane {
+    Term(Rc<Terminal>),
+    Settings(Rc<Page>),
+}
+impl Pane {
+    pub fn hwnd(&self) -> HWND {
+        match self {
+            Pane::Term(t) => t.hwnd(),
+            Pane::Settings(p) => p.hwnd(),
+        }
+    }
+}
+
 pub struct Tab {
     pub id: u32,
+    pub kind: RefCell<Kind>,
+    pub pane: RefCell<Option<Pane>>,
     browser: RefCell<Option<IExplorerBrowser>>,
     cookie: Cell<u32>,
     /// Where the tab is, or where it will open once first shown.
@@ -82,11 +126,25 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(id: u32, place: Pidl) -> Tab {
+    pub fn new(id: u32, place: Place) -> Tab {
+        let (place, kind) = match place {
+            Place::Files(p) => (p, Kind::Files),
+            Place::Other(k) => {
+                let p = Pidl::parse(THIS_PC).or_else(|_| Pidl::parse(HOME)).expect("This PC");
+                (p, k)
+            }
+        };
+        let (title, icon) = match &kind {
+            Kind::Files => (place.title(), place.small_icon().map(Rc::new)),
+            Kind::Terminal(s) => (s.title.clone().unwrap_or_else(|| "Terminal".into()), crate::window::terminal_icon()),
+            Kind::Settings(_) => ("Settings".into(), None),
+        };
         Tab {
             id,
-            title: RefCell::new(place.title()),
-            icon: RefCell::new(place.small_icon().map(Rc::new)),
+            kind: RefCell::new(kind),
+            pane: RefCell::new(None),
+            title: RefCell::new(title),
+            icon: RefCell::new(icon),
             browser: RefCell::new(None),
             cookie: Cell::new(0),
             place: RefCell::new(place),
@@ -100,11 +158,57 @@ impl Tab {
     pub fn browser(&self) -> Option<IExplorerBrowser> {
         self.browser.borrow().clone()
     }
+    pub fn is_files(&self) -> bool {
+        matches!(*self.kind.borrow(), Kind::Files)
+    }
+    pub fn terminal(&self) -> Option<Rc<Terminal>> {
+        match &*self.pane.borrow() {
+            Some(Pane::Term(t)) => Some(t.clone()),
+            _ => None,
+        }
+    }
+    pub fn page(&self) -> Option<Rc<Page>> {
+        match &*self.pane.borrow() {
+            Some(Pane::Settings(p)) => Some(p.clone()),
+            _ => None,
+        }
+    }
+    /// How the tab is saved with the session; None for one that isn't kept,
+    /// such as a terminal running an installer.
+    pub fn session(&self) -> Option<String> {
+        match &*self.kind.borrow() {
+            Kind::Files => Some(self.search.borrow().as_ref().map_or_else(|| self.place.borrow().parsing(), |s| s.0.parsing())),
+            Kind::Terminal(s) => s.session(),
+            Kind::Settings(pg) => Some(self.page().map_or_else(|| Page::session_of(pg), |p| p.session())),
+        }
+    }
+    /// A tab that opens the same thing.
+    pub fn place_again(&self) -> Place {
+        match &*self.kind.borrow() {
+            Kind::Files => Place::Files(self.place.borrow().clone()),
+            k => Place::Other(k.clone()),
+        }
+    }
 
     /// Creates the browser on first use, so restored tabs cost nothing.
     pub fn ensure(&self, app: &'static App, rc: RECT) -> Result<()> {
-        if self.browser.borrow().is_some() {
+        if self.browser.borrow().is_some() || self.pane.borrow().is_some() {
             return Ok(());
+        }
+        let kind = self.kind.borrow().clone();
+        match kind {
+            Kind::Files => {}
+            Kind::Terminal(spec) => {
+                let t = Terminal::open(app, self.id, spec, app.hwnd(), rc)?;
+                *self.title.borrow_mut() = t.title();
+                *self.pane.borrow_mut() = Some(Pane::Term(t));
+                return Ok(());
+            }
+            Kind::Settings(pg) => {
+                let p = Page::open(app, pg, app.hwnd(), rc)?;
+                *self.pane.borrow_mut() = Some(Pane::Settings(p));
+                return Ok(());
+            }
         }
         unsafe {
             let b: IExplorerBrowser = CoCreateInstance(&ExplorerBrowser, None, CLSCTX_INPROC_SERVER)?;
@@ -126,6 +230,11 @@ impl Tab {
 
     /// Drops the browser; `ensure` builds a new one at the same place.
     pub fn destroy(&self) {
+        match self.pane.borrow_mut().take() {
+            Some(Pane::Term(t)) => t.destroy(),
+            Some(Pane::Settings(p)) => p.destroy(),
+            None => {}
+        }
         let b = self.browser.borrow_mut().take();
         self.view.set(HWND::default());
         if let Some(b) = b {
@@ -148,6 +257,11 @@ impl Tab {
     }
 
     pub fn set_rect(&self, rc: RECT) {
+        if let Some(p) = &*self.pane.borrow() {
+            unsafe {
+                let _ = MoveWindow(p.hwnd(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, true);
+            }
+        }
         if let Some(b) = self.browser() {
             unsafe {
                 let _ = b.SetRect(None, rc);
@@ -156,6 +270,9 @@ impl Tab {
     }
 
     pub fn window(&self) -> Option<HWND> {
+        if let Some(p) = &*self.pane.borrow() {
+            return Some(p.hwnd());
+        }
         unsafe { self.browser()?.cast::<IOleWindow>().ok()?.GetWindow().ok() }
     }
     pub fn show(&self, on: bool) {
@@ -173,6 +290,12 @@ impl Tab {
         self.shell_view()?.cast().ok()
     }
     pub fn focus_view(&self) {
+        if let Some(p) = &*self.pane.borrow() {
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(p.hwnd()));
+            }
+            return;
+        }
         if let Some(v) = self.shell_view()
             && unsafe { v.GetWindow() }.is_ok_and(|h| h == self.view.get() && unsafe { IsWindow(Some(h)) }.as_bool())
         {

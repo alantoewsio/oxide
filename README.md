@@ -6,6 +6,7 @@ Windows File Explorer.
 ```powershell
 cargo run --release
 cargo run --release -- "C:\Windows"
+cargo run --release -- --terminal "C:\Windows"
 ```
 
 ## How it works
@@ -27,6 +28,34 @@ handling, session handling and crash recovery.
 | `dnd.rs` | Dropping on tabs and breadcrumbs |
 | `session.rs` | Saved state, log, crash recovery |
 | `uia.rs` | Accessibility for the parts Oxide draws |
+| `term/` | Terminal tabs: ConPTY and VT parsing (`alacritty_terminal`), Direct2D drawing, keys |
+| `term/config.rs` | Windows Terminal's profiles, schemes and settings, with Oxide's layer on top |
+| `term/pwsh.rs` | Installed and newest PowerShell, install and update through winget |
+| `settings.rs` | The Settings tab |
+
+## Terminal
+
+Oxide has Windows Terminal's tabs built in. The caret beside "+" opens
+Windows Terminal's dropdown: every profile, then a File Explorer tab, a text
+document (Explorer's New > Text Document in the current folder, otherwise
+Notepad) and Settings (Ctrl+,). "Open in Terminal" in a folder's menu, and
+`cmd`, `powershell`, `pwsh`, `wsl`, `bash` or `wt` typed in the address bar,
+open a terminal tab in that folder. Terminal tabs take Windows Terminal's key
+bindings (Ctrl+Shift+T, Ctrl+Shift+1..9, Ctrl+Shift+C/V, Ctrl+Alt+1..9 ...).
+
+Profiles are read the way Windows Terminal reads them: its built-in profiles,
+the generated ones (PowerShell 7, WSL distributions, Visual Studio shells),
+fragments, then the user's `settings.json` from the Windows Terminal package.
+Oxide never writes that file. What is changed on the Settings tab goes to
+`terminal.json` in Oxide's folder, which has the same layout and is laid over
+it. The Settings tab's PowerShell page compares the installed PowerShell 7
+with the newest release on GitHub and installs or updates it with winget in a
+terminal tab.
+
+`assets/terminal-defaults.json` holds Windows Terminal's built-in profiles and
+colour schemes, from its `defaults.json` (MIT licence, Copyright (c) Microsoft
+Corporation). The icons are drawn by `assets/icon.py` and
+`assets/terminal_icon.py`.
 
 ## Stability
 
