@@ -2,7 +2,9 @@
 use crate::gfx::*;
 use crate::menu::{self, Item, Menu};
 use crate::shell::*;
-use crate::tab::{Tab, cmd};
+use crate::settings::Pg;
+use crate::tab::{Kind, Place, Tab, cmd};
+use crate::term::{self, Spec, config};
 use crate::theme::Theme;
 use crate::{context, dnd, search, session, uia};
 use std::cell::{Cell, RefCell};
@@ -32,6 +34,8 @@ const WM_CHILDREN: u32 = WM_APP + 2;
 pub const WM_PRESS: u32 = WM_APP + 4;
 const WM_FOCUS_VIEW: u32 = WM_APP + 5;
 const WM_FOUND: u32 = WM_APP + 6;
+/// Closes tab `wParam` once the current message is done.
+const WM_CLOSE_TAB: u32 = WM_APP + 7;
 const T_STATUS: usize = 1;
 const T_SEARCH: usize = 2;
 const T_SAVE: usize = 3;
@@ -78,6 +82,8 @@ pub enum Hot {
     Tab(u32),
     Close(u32),
     NewTab,
+    /// The caret beside "+": the new tab dropdown.
+    NewMenu,
     Cmd(Cmd),
     Crumb(usize),
     Arrow(usize),
@@ -90,6 +96,7 @@ impl Hot {
             Hot::NewTab => 1,
             Hot::Overflow => 2,
             Hot::Address => 3,
+            Hot::NewMenu => 4,
             Hot::Cmd(c) => 100 + c as usize,
             Hot::Crumb(i) => 1000 + i,
             Hot::Arrow(i) => 2000 + i,
@@ -102,6 +109,7 @@ impl Hot {
             1 => Hot::NewTab,
             2 => Hot::Overflow,
             3 => Hot::Address,
+            4 => Hot::NewMenu,
             100..1000 => Hot::Cmd(*CMDS.get(k - 100)?),
             1000..2000 => Hot::Crumb(k - 1000),
             2000..3000 => Hot::Arrow(k - 2000),
@@ -168,7 +176,7 @@ pub struct App {
 thread_local! {
     static APP: Cell<Option<&'static App>> = const { Cell::new(None) };
 }
-fn app() -> Option<&'static App> {
+pub fn app() -> Option<&'static App> {
     APP.get()
 }
 
@@ -190,7 +198,7 @@ struct Children {
 
 impl App {
     /// Builds the window. It lives for the whole process, hence `'static`.
-    pub fn start(places: Vec<Pidl>, active: usize, state: &session::State) -> Result<&'static App> {
+    pub fn start(places: Vec<Place>, active: usize, state: &session::State) -> Result<&'static App> {
         let theme = Theme::current();
         theme.apply_process();
         let a: &'static App = Box::leak(Box::new(App {
@@ -369,7 +377,8 @@ impl App {
     fn body(&self) -> RECT {
         let (w, h) = self.size();
         let full = self.saved_placement.get().is_some();
-        let top = if full { 0.0 } else { TOP_H };
+        let files = self.current().is_none_or(|t| t.is_files());
+        let top = if full { 0.0 } else if files { TOP_H } else { TABS_H };
         R::new(0.0, top, w, (h - top).max(1.0)).px(self.scale())
     }
     pub fn activate(&'static self, id: u32) {
@@ -388,10 +397,18 @@ impl App {
         {
             o.show(false);
         }
+        unsafe {
+            let shown = t.is_files() && self.saved_placement.get().is_none();
+            let _ = ShowWindow(self.search.get(), if shown { SW_SHOW } else { SW_HIDE });
+        }
+        self.tab_changed(id);
         self.focus_soon();
         self.place_changed();
     }
     pub fn open_tab(&'static self, p: Pidl, front: bool) {
+        self.open_place(Place::Files(p), front);
+    }
+    pub fn open_place(&'static self, p: Place, front: bool) {
         let id = self.next.replace(self.next.get() + 1);
         let at = self.tabs.borrow().iter().position(|t| t.id == self.active.get()).map_or(0, |i| i + 1);
         self.tabs.borrow_mut().insert(at, Rc::new(Tab::new(id, p)));
@@ -419,7 +436,9 @@ impl App {
             }
         }
         let t = self.tabs.borrow_mut().remove(i);
-        session::remember_closed(&t.place.borrow().parsing());
+        if let Some(s) = t.session() {
+            session::remember_closed(&s);
+        }
         t.destroy();
         self.save_soon();
         self.repaint();
@@ -513,6 +532,13 @@ impl App {
     /// Refreshes everything that depends on which folder is shown.
     fn place_changed(&'static self) {
         let Some(t) = self.current() else { return };
+        if !t.is_files() {
+            unsafe {
+                let _ = SetWindowTextW(self.hwnd(), &HSTRING::from(format!("{} - Oxide", t.title.borrow())));
+            }
+            self.layout();
+            return;
+        }
         let mut crumbs = vec![];
         let mut c = Some(match &*t.search.borrow() {
             Some((from, _)) => from.clone(),
@@ -612,6 +638,11 @@ impl App {
             return;
         }
         let dir = self.current().and_then(|t| t.place.borrow().path());
+        // Explorer runs these in a console window; Oxide opens a terminal tab.
+        if let Some(spec) = terminal_command(&text, dir.clone()) {
+            self.open_terminal(spec, true);
+            return;
+        }
         background(self.hwnd(), WM_ADDRESS, move || {
             let rel = dir.as_ref().map(|d| std::path::Path::new(d).join(&text)).filter(|p| p.exists());
             // `absolute` also resolves "..".
@@ -717,6 +748,7 @@ impl App {
             }
             Hot::Close(id) => self.close_tab(id),
             Hot::NewTab => self.new_tab(),
+            Hot::NewMenu => self.new_tab_menu(),
             Hot::Address => self.begin_edit(),
             Hot::Crumb(i) => {
                 let p = self.crumbs.borrow().get(i).map(|c| c.pidl.clone());
@@ -833,7 +865,9 @@ impl App {
     pub fn set_panes(&'static self, p: Panes) {
         self.panes.set(p);
         for t in self.tabs.borrow().clone() {
-            t.destroy();
+            if t.is_files() {
+                t.destroy();
+            }
         }
         self.activate(self.active.get());
         self.save_soon();
@@ -865,6 +899,7 @@ impl App {
         v.push(Item::new("Options", '\u{E713}', move || {
             context::run(self.hwnd(), "rundll32.exe", "shell32.dll,Options_RunDLL 0", None);
         }));
+        v.push(Item::new("Settings", '\u{E713}', move || self.open_settings(None)).accel("Ctrl+,"));
         v
     }
 
@@ -875,7 +910,9 @@ impl App {
                 SetWindowLongW(h, GWL_STYLE, style);
                 let _ = SetWindowPlacement(h, &p);
                 let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
-                let _ = ShowWindow(self.search.get(), SW_SHOW);
+                if self.current().is_some_and(|t| t.is_files()) {
+                    let _ = ShowWindow(self.search.get(), SW_SHOW);
+                }
             } else {
                 self.end_edit();
                 let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -931,7 +968,7 @@ impl App {
         let mut v: Vec<Spot> = vec![];
         let mut add = |r: R, id: Hot, name: &str, enabled: bool| v.push(Spot { r, id, name: name.to_string(), enabled });
         let tabs = self.tabs.borrow();
-        let tw = ((w - CAPTION_W - 60.0) / tabs.len().max(1) as f32).clamp(40.0, 248.0);
+        let tw = ((w - CAPTION_W - 84.0) / tabs.len().max(1) as f32).clamp(40.0, 248.0);
         let mut x = 4.0;
         for t in tabs.iter() {
             add(R::new(x, 8.0, tw, 32.0), Hot::Tab(t.id), &t.title.borrow(), true);
@@ -941,7 +978,13 @@ impl App {
             x += tw;
         }
         add(R::new(x + 4.0, 12.0, 32.0, 24.0), Hot::NewTab, "Add new tab (Ctrl+T)", true);
+        add(R::new(x + 36.0, 12.0, 24.0, 24.0), Hot::NewMenu, "Open a new tab (Ctrl+Shift+Space)", true);
         let Some(t) = self.current() else { return };
+        if !t.is_files() {
+            drop(add);
+            *self.spots.borrow_mut() = v;
+            return;
+        }
         let (back, fwd) = {
             let h = t.history.borrow();
             (h.can_back(), h.can_forward())
@@ -1036,7 +1079,9 @@ impl App {
         let (w, _) = self.size();
         let s = self.scale();
         let t = self.theme.get();
-        let r = self.gfx.paint(dc, R::new(0.0, 0.0, w, TOP_H), s, |p| self.draw_top(p, &t, w));
+        let files = self.current().is_none_or(|t| t.is_files());
+        let h = if files { TOP_H } else { TABS_H };
+        let r = self.gfx.paint(dc, R::new(0.0, 0.0, w, h), s, |p| self.draw_top(p, &t, w, files));
         if let Err(e) = r {
             session::log(&format!("paint: {e}"));
         }
@@ -1048,7 +1093,10 @@ impl App {
         }
     }
 
-    fn draw_top(&self, p: &Painter, t: &Theme, w: f32) {
+    fn draw_top(&self, p: &Painter, t: &Theme, w: f32, files: bool) {
+        if !files {
+            return self.draw_tabs(p, t);
+        }
         // Rows below the strip cover the glass.
         p.fill(R::new(0.0, TABS_H, w, NAV_H), t.nav);
         p.fill(R::new(0.0, CMD_Y, w, TOP_H - CMD_Y), t.cmd);
@@ -1069,34 +1117,14 @@ impl App {
             p.glyph('\u{E7F4}', R::new(ar.x + 9.0, ar.y, 24.0, 32.0), t.dim);
             p.glyph_small('\u{E76C}', R::new(ar.x + 39.0, ar.y, 24.0, 32.0), t.dim);
         }
+        self.draw_tabs(p, t);
         let details = self.panes.get().details;
         let spots = self.spots.borrow();
         for s in spots.iter() {
             let c = if s.enabled { t.text } else { t.disabled };
             let r = s.r;
             match s.id {
-                Hot::Tab(id) => {
-                    let on = id == self.active.get();
-                    if on {
-                        // Rounded at the top, joined to the row below.
-                        p.round(R::new(r.x, r.y, r.w, r.h + 8.0), 8.0, t.nav);
-                    } else if matches!(self.hot.get(), Some(Hot::Tab(i) | Hot::Close(i)) if i == id) {
-                        p.round(R::new(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 6.0), 6.0, t.hover);
-                    }
-                    let tab = self.tabs.borrow().iter().find(|t| t.id == id).cloned();
-                    if let Some(i) = tab.and_then(|t| t.icon.borrow().clone()) {
-                        p.image(&i, R::new(r.x + 12.0, r.y + 8.0, 16.0, 16.0), 1.0);
-                    }
-                    p.text(&s.name, R::new(r.x + 38.0, r.y, r.w - 38.0 - 40.0, r.h), Font::Body, c, false);
-                }
-                Hot::Close(_) => {
-                    self.back(p, s, t);
-                    p.glyph_small('\u{E8BB}', r, t.text);
-                }
-                Hot::NewTab => {
-                    self.back(p, s, t);
-                    p.glyph_small('\u{E710}', r, t.text);
-                }
+                Hot::Tab(_) | Hot::Close(_) | Hot::NewTab | Hot::NewMenu => {}
                 Hot::Address => {}
                 Hot::Overflow => {
                     self.back(p, s, t);
@@ -1147,6 +1175,63 @@ impl App {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// The colour under the active tab and the text on it: a terminal's tab
+    /// takes the terminal's background, as in Windows Terminal.
+    fn tab_colors(&self, tab: &Tab, t: &Theme) -> (C, C) {
+        if let Some(term) = tab.terminal() {
+            let bg = term.background();
+            let l = ((bg >> 16 & 255) * 299 + (bg >> 8 & 255) * 587 + (bg & 255) * 114) / 1000;
+            return (C(0xff000000 | bg), if l > 140 { C(0xff1b1b1b) } else { C(0xffffffff) });
+        }
+        if tab.page().is_some() {
+            return (crate::settings::background(t), t.text);
+        }
+        (t.nav, t.text)
+    }
+    fn draw_tabs(&self, p: &Painter, t: &Theme) {
+        let spots = self.spots.borrow();
+        let active = self.current();
+        let text_on = active.as_ref().map_or(t.text, |a| self.tab_colors(a, t).1);
+        for s in spots.iter() {
+            let r = s.r;
+            match s.id {
+                Hot::Tab(id) => {
+                    let on = id == self.active.get();
+                    let tab = self.tabs.borrow().iter().find(|t| t.id == id).cloned();
+                    let mut c = if s.enabled { t.text } else { t.disabled };
+                    if on {
+                        let (bg, fg) = tab.as_ref().map_or((t.nav, t.text), |x| self.tab_colors(x, t));
+                        // Rounded at the top, joined to the row below.
+                        p.round(R::new(r.x, r.y, r.w, r.h + 8.0), 8.0, bg);
+                        c = fg;
+                    } else if matches!(self.hot.get(), Some(Hot::Tab(i) | Hot::Close(i)) if i == id) {
+                        p.round(R::new(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 6.0), 6.0, t.hover);
+                    }
+                    let settings = tab.as_ref().is_some_and(|x| matches!(*x.kind.borrow(), Kind::Settings(_)));
+                    if settings {
+                        p.glyph('\u{E713}', R::new(r.x + 8.0, r.y + 4.0, 24.0, 24.0), c);
+                    } else if let Some(i) = tab.and_then(|t| t.icon.borrow().clone()) {
+                        p.image(&i, R::new(r.x + 12.0, r.y + 8.0, 16.0, 16.0), 1.0);
+                    }
+                    p.text(&s.name, R::new(r.x + 38.0, r.y, r.w - 38.0 - 40.0, r.h), Font::Body, c, false);
+                }
+                Hot::Close(id) => {
+                    self.back(p, s, t);
+                    p.glyph_small('\u{E8BB}', r, if id == self.active.get() { text_on } else { t.text });
+                }
+                Hot::NewTab => {
+                    self.back(p, s, t);
+                    p.glyph_small('\u{E710}', r, t.text);
+                }
+                Hot::NewMenu => {
+                    self.back(p, s, t);
+                    p.glyph_small('\u{E70D}', r, t.text);
+                }
+                _ => {}
             }
         }
     }
@@ -1213,9 +1298,11 @@ impl App {
             && drag
         {
             // Dropped away from the strip: the tab becomes its own window.
-            if !(-30.0..TABS_H + 40.0).contains(&y) && self.tabs.borrow().len() > 1 {
-                if let Some(t) = self.tab(id) {
-                    session::spawn(&t.place.borrow().parsing());
+            // A running terminal can't move to another process.
+            let movable = self.tab(id).is_some_and(|t| t.terminal().is_none());
+            if movable && !(-30.0..TABS_H + 40.0).contains(&y) && self.tabs.borrow().len() > 1 {
+                if let Some(s) = self.tab(id).and_then(|t| t.session()) {
+                    session::spawn(&s);
                 }
                 self.close_tab(id);
             }
@@ -1240,12 +1327,7 @@ impl App {
             Item::new("Close other tabs", '\0', move || others(false)).enabled(many),
             Item::new("Close tabs to the right", '\0', move || others(true)).enabled(!last),
             Item::sep(),
-            Item::new("Duplicate tab", '\0', move || {
-                if let Some(t) = self.tab(id) {
-                    let p = t.place.borrow().clone();
-                    self.open_tab(p, true);
-                }
-            }),
+            Item::new("Duplicate tab", '\0', move || self.duplicate(id)),
             Item::new("Reopen closed tab", '\0', move || self.reopen()).accel("Ctrl+Shift+T").enabled(session::has_closed()),
         ];
         menu::show(&self.gfx, self.theme.get(), self.hwnd(), Menu { items, ..Default::default() }, at, false);
@@ -1271,8 +1353,20 @@ impl App {
         self.dropdown(Hot::Cmd(Cmd::Back), items);
     }
     fn reopen(&'static self) {
-        if let Some(p) = session::take_closed().and_then(|s| Pidl::parse(&s).ok()) {
-            self.open_tab(p, true);
+        if let Some(p) = session::take_closed().and_then(|s| Place::parse(&s)) {
+            self.open_place(p, true);
+        }
+    }
+    fn duplicate(&'static self, id: u32) {
+        if let Some(t) = self.tab(id) {
+            let mut p = t.place_again();
+            // The copy of a terminal starts where the shell is now.
+            if let Place::Other(Kind::Terminal(s)) = &mut p
+                && let Some(term) = t.terminal()
+            {
+                *s = term.spec.clone();
+            }
+            self.open_place(p, true);
         }
     }
     /// The spot under a screen point: used by drag and drop.
@@ -1286,7 +1380,7 @@ impl App {
     }
     pub fn spot_place(&self, h: Hot) -> Option<Pidl> {
         match h {
-            Hot::Tab(id) | Hot::Close(id) => self.tab(id).map(|t| t.place.borrow().clone()),
+            Hot::Tab(id) | Hot::Close(id) => self.tab(id).filter(|t| t.is_files()).map(|t| t.place.borrow().clone()),
             Hot::Crumb(i) => self.crumbs.borrow().get(i).map(|c| c.pidl.clone()),
             _ => None,
         }
@@ -1327,6 +1421,12 @@ impl App {
             let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
             let k = VIRTUAL_KEY(m.wParam.0 as u16);
             let ch = k.0 as u8 as char;
+            if term::is_terminal(m.hwnd) {
+                return self.terminal_key(k, ctrl, shift, alt);
+            }
+            if self.current().is_some_and(|t| !t.is_files()) {
+                return self.page_key(k, ctrl, shift, alt);
+            }
             if m.hwnd == self.addr.get() || m.hwnd == self.search.get() {
                 let is_search = m.hwnd == self.search.get();
                 match k {
@@ -1363,7 +1463,12 @@ impl App {
         unsafe { (Interface::vtable(&i).TranslateAcceleratorIO)(i.as_raw(), m) == S_OK }
     }
     fn in_view(&self, h: HWND) -> bool {
-        self.current().is_some_and(|t| unsafe { IsChild(t.view.get(), h).as_bool() })
+        self.current().is_some_and(|t| unsafe {
+            match t.pane.borrow().as_ref() {
+                Some(p) => p.hwnd() == h || IsChild(p.hwnd(), h).as_bool(),
+                None => IsChild(t.view.get(), h).as_bool(),
+            }
+        })
     }
     fn shortcut(&'static self, k: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
         let ch = k.0 as u8 as char;
@@ -1393,6 +1498,7 @@ impl App {
                     'L' => self.begin_edit(),
                     'E' | 'F' => self.focus_search(),
                     'R' => self.command(Cmd::Refresh),
+                    _ if k == VK_OEM_COMMA => self.open_settings(None),
                     _ => return false,
                 },
             },
@@ -1414,6 +1520,7 @@ impl App {
                             context::copy_paths(self, &t);
                         }
                     }
+                    _ if k == VK_SPACE => self.new_tab_menu(),
                     _ => return false,
                 },
             },
@@ -1469,12 +1576,13 @@ impl App {
             rect = self.saved_placement.get().map_or(p.rcNormalPosition, |s| s.0.rcNormalPosition);
         }
         let tabs = self.tabs.borrow();
+        let kept: Vec<(u32, String)> = tabs.iter().filter_map(|t| Some((t.id, t.session()?))).collect();
         session::save(&session::State {
             rect: Some(rect),
             maximized,
             panes: self.panes.get(),
-            active: tabs.iter().position(|t| t.id == self.active.get()).unwrap_or(0),
-            tabs: tabs.iter().map(|t| t.search.borrow().as_ref().map_or_else(|| t.place.borrow().parsing(), |s| s.0.parsing())).collect(),
+            active: kept.iter().position(|t| t.0 == self.active.get()).unwrap_or(0),
+            tabs: kept.into_iter().map(|t| t.1).collect(),
         });
     }
     fn close(&'static self) {
@@ -1500,10 +1608,259 @@ impl App {
             self.control_theme();
             for tab in self.tabs.borrow().iter() {
                 t.apply_control(tab.view.get());
+                if let Some(p) = tab.page() {
+                    p.theme_changed();
+                }
             }
             self.repaint();
         }
     }
+}
+
+/// Shortcut text for the first nine profiles, as Windows Terminal shows it.
+const PROFILE_KEYS: [&str; 9] = ["Ctrl+Shift+1", "Ctrl+Shift+2", "Ctrl+Shift+3", "Ctrl+Shift+4", "Ctrl+Shift+5", "Ctrl+Shift+6", "Ctrl+Shift+7", "Ctrl+Shift+8", "Ctrl+Shift+9"];
+
+/// Terminal tabs and the settings page.
+impl App {
+    pub fn open_terminal(&'static self, spec: Spec, front: bool) {
+        self.open_place(Place::Other(Kind::Terminal(spec)), front);
+    }
+    /// Opens a profile by its place in the dropdown.
+    fn open_profile(&'static self, n: usize) {
+        let g = config::current().visible().nth(n).map(|p| p.guid.clone());
+        if let Some(g) = g {
+            self.open_terminal(Spec { profile: Some(g), ..Default::default() }, true);
+        }
+    }
+    /// There is one settings tab; asking again brings it forward.
+    pub fn open_settings(&'static self, pg: Option<Pg>) {
+        let found = self.tabs.borrow().iter().find(|t| matches!(*t.kind.borrow(), Kind::Settings(_))).cloned();
+        match found {
+            Some(t) => {
+                self.activate(t.id);
+                if let (Some(pg), Some(p)) = (pg, t.page()) {
+                    p.show_page(pg);
+                }
+            }
+            None => {
+                let from_files = self.current().is_some_and(|t| t.is_files());
+                let pg = pg.unwrap_or(if from_files { Pg::Explorer } else { Pg::Startup });
+                self.open_place(Place::Other(Kind::Settings(pg)), true);
+            }
+        }
+    }
+    /// A terminal's title or state changed.
+    pub fn tab_changed(&self, id: u32) {
+        let Some(t) = self.tab(id) else { return };
+        if let Some(term) = t.terminal() {
+            let title = term.title();
+            if *t.title.borrow() != title {
+                *t.title.borrow_mut() = title;
+            }
+        }
+        if id == self.active.get() && !t.is_files() {
+            unsafe {
+                let _ = SetWindowTextW(self.hwnd(), &HSTRING::from(format!("{} - Oxide", t.title.borrow())));
+            }
+        }
+        self.repaint();
+    }
+    /// The settings page moved to another page.
+    pub fn tab_changed_any(&self) {
+        self.save_soon();
+        self.repaint();
+    }
+    pub fn close_tab_soon(&self, id: u32) {
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE_TAB, WPARAM(id as usize), LPARAM(0));
+        }
+    }
+    /// Open terminals take changed settings at once.
+    pub fn terminal_settings_changed(&self) {
+        for t in self.tabs.borrow().iter() {
+            if let Some(x) = t.terminal() {
+                x.settings_changed();
+            }
+        }
+        self.repaint();
+    }
+
+    /// Windows Terminal's new tab dropdown, with Oxide's own tabs added.
+    fn new_tab_menu(&'static self) {
+        let s = config::current();
+        let mut items = vec![];
+        for (i, p) in s.visible().enumerate() {
+            let g = p.guid.clone();
+            let mut it = Item::new(p.name.replace('&', "&&"), '\u{E756}', move || self.open_terminal(Spec { profile: Some(g.clone()), ..Default::default() }, true));
+            if let Some(img) = s.icon_file(p).and_then(|f| Image::from_file(&f)) {
+                it.icon = menu::Icon::Image(Rc::new(img));
+            }
+            if let Some(k) = PROFILE_KEYS.get(i) {
+                it = it.accel(k);
+            }
+            items.push(it);
+        }
+        items.push(Item::sep());
+        let mut files = Item::new("File Explorer", '\u{EC50}', move || self.new_tab()).accel("Ctrl+T");
+        if let Some(img) = session::home().ok().and_then(|p| p.small_icon()) {
+            files.icon = menu::Icon::Image(Rc::new(img));
+        }
+        items.push(files);
+        items.push(Item::new("Text document", '\u{E8A5}', move || self.new_text_document()));
+        items.push(Item::sep());
+        items.push(Item::new("Settings", '\u{E713}', move || self.open_settings(None)).accel("Ctrl+,"));
+        self.dropdown(Hot::NewMenu, items);
+    }
+    /// In a folder: Explorer's New > Text Document, which then renames it.
+    /// Elsewhere a new document in Notepad.
+    fn new_text_document(&'static self) {
+        if let Some(t) = self.current().filter(|t| t.is_files() && t.place.borrow().path().is_some()) {
+            let name = text_type_name();
+            let act = context::new_items(self, &t)
+                .into_iter()
+                .find(|i| name.as_deref().is_some_and(|n| i.text.replace('&', "").eq_ignore_ascii_case(n)))
+                .and_then(|i| i.act);
+            if let Some(act) = act {
+                act();
+                return;
+            }
+        }
+        context::run(self.hwnd(), "notepad.exe", "", None);
+    }
+
+    /// Windows Terminal's key bindings, for a focused terminal. Keys it does
+    /// not bind go to the shell.
+    fn terminal_key(&'static self, k: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
+        use alacritty_terminal::grid::Scroll;
+        let Some(tab) = self.current() else { return false };
+        let Some(term) = tab.terminal() else { return false };
+        let ch = k.0 as u8 as char;
+        let digit = ('1'..='9').contains(&ch);
+        let n = (k.0 as usize).wrapping_sub(b'1' as usize);
+        let s = config::current();
+        let user = |keys: &str| s.bound(keys).map(str::to_string);
+        match (ctrl, shift, alt) {
+            (true, true, false) => match k {
+                VK_TAB => self.cycle(-1),
+                VK_UP => term.scroll(Scroll::Delta(1)),
+                VK_DOWN => term.scroll(Scroll::Delta(-1)),
+                VK_PRIOR => term.scroll(Scroll::PageUp),
+                VK_NEXT => term.scroll(Scroll::PageDown),
+                VK_HOME => term.scroll(Scroll::Top),
+                VK_END => term.scroll(Scroll::Bottom),
+                VK_SPACE => self.new_tab_menu(),
+                _ if digit => self.open_profile(n),
+                _ => match ch {
+                    'C' => {
+                        term.copy();
+                    }
+                    'V' => term.paste(),
+                    'A' => term.select_all(),
+                    'T' => self.open_terminal(Spec::default(), true),
+                    'D' => self.duplicate(tab.id),
+                    'W' => self.close_tab(tab.id),
+                    'N' => session::spawn(Spec::PREFIX),
+                    _ => return false,
+                },
+            },
+            (true, false, false) => match k {
+                VK_TAB => self.cycle(1),
+                VK_INSERT => {
+                    term.copy();
+                }
+                VK_OEM_COMMA => self.open_settings(None),
+                VK_OEM_PLUS | VK_ADD => term.zoom(0.1),
+                VK_OEM_MINUS | VK_SUBTRACT => term.zoom(-0.1),
+                _ if ch == '0' || k == VK_NUMPAD0 => term.zoom(0.0),
+                // Ctrl+C copies only a selection, as in Windows Terminal.
+                _ if ch == 'C' && term.has_selection() => {
+                    term.copy();
+                }
+                _ if ch == 'V' && user("ctrl+v").as_deref() == Some("paste") => term.paste(),
+                _ => return false,
+            },
+            (true, false, true) if digit => {
+                let id = {
+                    let t = self.tabs.borrow();
+                    if n == 8 { t.last() } else { t.get(n) }.map(|t| t.id)
+                };
+                if let Some(id) = id {
+                    self.activate(id);
+                }
+            }
+            (false, true, false) if k == VK_INSERT => term.paste(),
+            (false, false, true) if k == VK_RETURN => self.full_screen(),
+            (false, false, false) if k == VK_F11 => self.full_screen(),
+            _ => return false,
+        }
+        true
+    }
+    /// Tab keys while the settings page has the focus.
+    fn page_key(&'static self, k: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
+        let ch = k.0 as u8 as char;
+        let digit = ('1'..='9').contains(&ch);
+        match (ctrl, shift, alt) {
+            (true, false, false) if k == VK_TAB || digit || matches!(ch, 'T' | 'W' | 'N') || k == VK_F4 => return self.shortcut(k, ctrl, shift, alt),
+            (true, true, false) if k == VK_TAB || ch == 'T' => return self.shortcut(k, ctrl, shift, alt),
+            (true, true, false) if k == VK_SPACE => self.new_tab_menu(),
+            (false, false, false) if k == VK_F11 => self.full_screen(),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The rusted terminal icon (see build.rs) for terminal tabs.
+pub fn terminal_icon() -> Option<Rc<Image>> {
+    thread_local! {
+        static ICON: RefCell<Option<Rc<Image>>> = const { RefCell::new(None) };
+    }
+    ICON.with(|i| {
+        if i.borrow().is_none() {
+            let h = unsafe {
+                let inst = GetModuleHandleW(None).ok()?;
+                LoadImageW(Some(inst.into()), PCWSTR(2 as _), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR).ok()?
+            };
+            *i.borrow_mut() = Image::from_icon(HICON(h.0)).map(Rc::new);
+        }
+        i.borrow().clone()
+    })
+}
+
+/// What Explorer calls a .txt file in its New menu.
+fn text_type_name() -> Option<String> {
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
+    let class = crate::ext::reg_string(HKEY_CLASSES_ROOT, ".txt", "")?;
+    let name = crate::ext::reg_string(HKEY_CLASSES_ROOT, &class, "")?;
+    Some(name)
+}
+
+/// Shells typed into the address bar open as terminal tabs in this folder.
+fn terminal_command(text: &str, dir: Option<String>) -> Option<Spec> {
+    let text = text.trim();
+    let (first, rest) = text.split_once(' ').unwrap_or((text, ""));
+    let exe = first.trim_matches('"').to_ascii_lowercase();
+    let exe = exe.strip_suffix(".exe").unwrap_or(&exe).to_string();
+    if !matches!(exe.as_str(), "cmd" | "powershell" | "pwsh" | "wt" | "wsl" | "bash") {
+        return None;
+    }
+    let dir = dir.filter(|d| std::path::Path::new(d).is_dir());
+    if exe == "wt" {
+        return Some(Spec { dir, ..Default::default() });
+    }
+    if rest.trim().is_empty() && exe != "bash" {
+        let s = config::current();
+        let program = |p: &config::Profile| {
+            let c = p.commandline();
+            let first = if let Some(r) = c.strip_prefix('"') { r.split('"').next().unwrap_or("").to_string() } else { c.split(' ').next().unwrap_or("").to_string() };
+            let name = std::path::Path::new(&first).file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            name.strip_suffix(".exe").unwrap_or(&name).to_string()
+        };
+        if let Some(p) = s.profiles.iter().filter(|p| !p.hidden).chain(s.profiles.iter()).find(|p| program(p) == exe) {
+            return Some(Spec { profile: Some(p.guid.clone()), dir, ..Default::default() });
+        }
+    }
+    Some(Spec { command: Some(text.to_string()), title: Some(first.trim_matches('"').to_string()), dir, profile: None })
 }
 
 fn addr_rect(w: f32) -> R {
@@ -1782,6 +2139,7 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
             }
             WM_ADDRESS => a.address_ready(*Box::from_raw(l.0 as *mut Address)),
             WM_FOUND => a.found(*Box::from_raw(l.0 as *mut Found)),
+            WM_CLOSE_TAB => a.close_tab(w.0 as u32),
             WM_CHILDREN => {
                 let c = *Box::from_raw(l.0 as *mut Children);
                 let items = c.list.into_iter().map(|(n, p, i)| Item {
@@ -1821,13 +2179,21 @@ mod tests {
     use super::*;
     #[test]
     fn element_keys_round_trip() {
-        let mut all = vec![Hot::NewTab, Hot::Overflow, Hot::Address, Hot::Crumb(3), Hot::Arrow(4), Hot::Tab(7), Hot::Close(7)];
+        let mut all = vec![Hot::NewTab, Hot::NewMenu, Hot::Overflow, Hot::Address, Hot::Crumb(3), Hot::Arrow(4), Hot::Tab(7), Hot::Close(7)];
         all.extend(CMDS.map(Hot::Cmd));
         for h in all {
             assert_eq!(Hot::from_key(h.key()), Some(h));
         }
         assert_eq!(Hot::from_key(0), None);
         assert_eq!(Hot::from_key(999), None);
+    }
+    #[test]
+    fn shells_typed_in_the_address_bar() {
+        assert!(terminal_command("notepad", None).is_none());
+        assert_eq!(terminal_command("wt", Some(r"C:\Windows".into())).unwrap().dir.as_deref(), Some(r"C:\Windows"));
+        let s = terminal_command("cmd /k dir", None).unwrap();
+        assert_eq!((s.command.as_deref(), s.title.as_deref()), (Some("cmd /k dir"), Some("cmd")));
+        assert!(terminal_command("cmd.exe", None).is_some());
     }
     #[test]
     fn bars_never_overlap() {

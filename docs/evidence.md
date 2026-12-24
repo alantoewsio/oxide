@@ -21,6 +21,28 @@ the accessibility tree and screenshots of a running Explorer window.
 - `ext.rs`: packaged verbs come from each package's `AppxManifest.xml`. Packages
   with an external location keep it in `%ProgramFiles%\WindowsApps\<package>`.
 
+### Windows Terminal 1.25.3521.0
+
+| File | Facts | REA evidence ID starts with |
+| --- | --- | --- |
+| package folder | file inventory | `ev_82ef0419` |
+| TerminalConnection.dll | imports (ConPTY) | `ev_2029acdc` |
+| WindowsTerminalShellExt.dll | exports (COM server) | `ev_26f75315` |
+
+- `AppxManifest.xml`: the "Open in Terminal" verb `OpenTerminalHere`, class
+  `{9f156763-7844-4dc4-b2b1-901f640f5155}`, for `Directory` and
+  `Directory\Background`. `context.rs` leaves it out and adds its own entry.
+- `defaults.json`: built-in profiles, colour schemes and key bindings
+  (`assets/terminal-defaults.json`, `window.rs` `terminal_key`).
+- `resources.pri`: the names and order of the settings pages (Startup,
+  Interaction, Color schemes, Actions, Profiles, Open JSON file) and of their
+  settings.
+- Profile GUIDs are version 5 UUIDs over the UTF-16LE name: namespace
+  `{2bde4a90-d05f-401c-9492-e40884ead1d8}` for the built-in ones, and for
+  generated ones a namespace made from `{f65ddb7e-706b-4499-8a50-40313caf510a}`
+  and the generator's name. Checked against the GUIDs in a real
+  `settings.json` (`config.rs` tests).
+
 ## Observed in the running Explorer
 
 - Layout at 100% scale: 40 px tab strip, 48 px navigation row, 46 px command
@@ -48,3 +70,13 @@ the accessibility tree and screenshots of a running Explorer window.
 - "Open in new window" from the classic menu opens Explorer, not Oxide.
 - The navigation pane highlights only the exact folder, not the drive it is on.
 - Oxide does not register itself as the default handler for folders.
+
+## Known differences from Windows Terminal
+
+- No split panes, search (Ctrl+Shift+F), command palette, themes or
+  appearance settings beyond fonts, colours, cursor and padding.
+- Oxide is not offered as the default terminal application; consoles that
+  other programs start still open in Windows Terminal or conhost.
+- "Open in Terminal" from the classic menu ("Show more options") opens
+  Windows Terminal.
+- Visual Studio profiles appear only if `vswhere` finds an installation.

@@ -62,6 +62,7 @@ pub enum Font {
     Small,
     Icon,
     IconSmall,
+    Title,
 }
 
 /// 32-bit premultiplied pixels; `id` keys the per-render-target bitmap cache.
@@ -101,6 +102,15 @@ impl Image {
             })();
             let _ = DestroyIcon(icon);
             r.ok()
+        }
+    }
+    /// Reads an image file (PNG, ICO, JPEG...).
+    pub fn from_file(path: &std::path::Path) -> Option<Image> {
+        unsafe {
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let d = wic.CreateDecoderFromFilename(&HSTRING::from(path.as_os_str()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+            let f = d.GetFrame(0).ok()?;
+            Image::from_source(&wic, &f.cast().ok()?).ok()
         }
     }
     /// Reads a menu bitmap; the bitmap stays owned by whoever made the menu.
@@ -161,6 +171,7 @@ impl Gfx {
             Font::Small => (w!("Segoe UI Variable Text"), 11.5, DWRITE_FONT_WEIGHT_NORMAL),
             Font::Icon => (w!("Segoe Fluent Icons"), 16.0, DWRITE_FONT_WEIGHT_NORMAL),
             Font::IconSmall => (w!("Segoe Fluent Icons"), 10.0, DWRITE_FONT_WEIGHT_NORMAL),
+            Font::Title => (w!("Segoe UI Variable Display"), 28.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
         };
         unsafe {
             let t = self.dwrite.CreateTextFormat(name, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""))?;
