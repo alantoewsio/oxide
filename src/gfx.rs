@@ -45,6 +45,11 @@ impl R {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct C(pub u32);
 impl C {
+    /// The same colour, `a` (0 to 1) as opaque.
+    pub fn fade(self, a: f32) -> C {
+        let v = (self.0 >> 24) as f32 * a.clamp(0.0, 1.0);
+        C((v.round() as u32) << 24 | self.0 & 0xffffff)
+    }
     fn d2d(self) -> D2D1_COLOR_F {
         let c = |s: u32| ((self.0 >> s) & 255) as f32 / 255.0;
         D2D1_COLOR_F { r: c(16), g: c(8), b: c(0), a: c(24) }
@@ -334,6 +339,19 @@ impl Painter<'_> {
             }
             Ok::<(), Error>(())
         })();
+    }
+    /// Part of a circle, clockwise from the top; `part` is 0 to 1.
+    pub fn arc(&self, cx: f32, cy: f32, rad: f32, part: f32, c: C, width: f32) {
+        let part = part.clamp(0.0, 1.0);
+        let n = (part * 72.0).ceil() as usize;
+        if n == 0 || rad <= 0.0 || c.0 >> 24 == 0 {
+            return;
+        }
+        let at = |i: usize| {
+            let a = part * i as f32 / n as f32 * std::f32::consts::TAU;
+            (cx + rad * a.sin(), cy - rad * a.cos())
+        };
+        self.path(&(0..=n).map(at).collect::<Vec<_>>(), c, false, width);
     }
     /// Text in any installed font, for previews of the editor's font.
     pub fn text_in(&self, s: &str, r: R, family: &str, size: f32, weight: u16, italic: bool, c: C) {

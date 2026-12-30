@@ -4,6 +4,7 @@
 //! Only cheap checks run before the menu appears. Classic shell extensions
 //! are loaded by "Show more options", packaged ones arrive late (ext.rs).
 use crate::ext::{self, Command, verbs};
+use crate::extract;
 use crate::gfx::Image;
 use crate::menu::{self, Item, LateItem, Menu};
 use crate::session;
@@ -705,6 +706,13 @@ fn selection_menu(a: &'static App, t: &Rc<Tab>, sel: &[IShellItem], at: Attribut
     }
     if ext == ".zip" {
         v.push(Item::new("Extract All...", '\u{E8B7}', verb("extract")));
+    }
+    // Any mix of archives will do, as in the Files app.
+    let paths = || sel.iter().zip(&items).map(|(i, p)| p.path().filter(|p| !is_folder(i) && extract::is_archive(&extension(p))).map(std::path::PathBuf::from));
+    if sel.len() == items.len()
+        && let Some(paths) = paths().collect::<Option<Vec<_>>>()
+    {
+        v.push(Item::new("Extract here (smart)", '\u{F012}', move || a.extract(&paths)));
     }
     if one && folder {
         v.push(Item::new("Pin to Quick access", '\u{E718}', verb("pintohome")));

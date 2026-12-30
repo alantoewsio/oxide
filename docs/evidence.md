@@ -157,3 +157,32 @@ glyphs are from the system's icon font.
 
 - "Provide feedback" opens Feedback Hub without the process filled in.
 - "Always on top" holds while the Task Manager is the tab in front.
+
+## Extract here (smart)
+
+From the source of the Files app, tag v4.4 (github.com/files-community/Files,
+MIT licence); version 4.4.0.0 was installed. Nothing had to be decompiled.
+
+### Observed
+
+- The entry's label, the archive types it is offered for, and that all
+  selected items have to be such files.
+- "Smart": one top-level name, whether a folder or a single file, goes to the
+  archive's folder; anything else into a folder with the archive's name.
+- The card: file name, "x of y processed", expandable, speed over percent as
+  the graph with a line at the current speed.
+- It extracts with 7-Zip 26.00. `assets/7z.dll` is the `7z64.dll` in the
+  source, the same file as in the installed package: SHA-256
+  `bbd705e3b58ca7677c1e9e67473f166a6712da034dcb567d571fbb67507a443f`.
+
+### Known differences
+
+- Several archives are extracted at the same time, not one after another.
+- An existing folder or file is never written over.
+- An archive with a path that leads out of the folder is refused.
+- There is no Ctrl+Shift+E.
+
+### Unknown or not checked
+
+- .rar, .lzh and .7z with a password: no samples to try. They go through the
+  same library.

@@ -20,7 +20,8 @@ builds the release and `target\installer\oxide-<version>-setup.exe` with
 [Inno Setup 6](https://jrsoftware.org/isinfo.php). It installs for the
 current user, without administrator rights, in `%LOCALAPPDATA%\Programs\Oxide`
 with a Start menu entry. The C runtime is linked in (`.cargo/config.toml`),
-so nothing else is needed. `installer/notices.py` writes the licences of
+so nothing else is needed but `7z.dll`, which goes beside `oxide.exe` (the
+build puts it there). `installer/notices.py` writes the licences of
 everything built into `oxide.exe` to `THIRD-PARTY-NOTICES.txt`, which is
 installed beside it. Uninstalling also removes Oxide's file type
 registration.
@@ -43,6 +44,8 @@ handling, session handling and crash recovery.
 | `search.rs` | Search text to results folder |
 | `dnd.rs` | Dropping on tabs and breadcrumbs |
 | `session.rs` | Saved state, log, crash recovery |
+| `extract/mod.rs`, `sevenzip.rs` | Extracting archives: the process that does it, its record, 7-Zip's library |
+| `extract/panel.rs` | The extraction panel and the progress ring |
 | `uia.rs` | Accessibility for the parts Oxide draws |
 | `doc.rs`, `text.rs` | Editor tabs (RichEdit), encodings, line endings, Markdown styling |
 | `spell.rs` | Suggestions and autocorrect from the Windows spell checker |
@@ -56,6 +59,32 @@ handling, session handling and crash recovery.
 | `taskman/page.rs`, `view.rs`, `table.rs`, `perf.rs`, `dialogs.rs` | The Task Manager tab: pages, columns, menus, graphs, dialogs |
 | `taskman/proc.rs`, `hw.rs`, `lists.rs`, `nt.rs` | What it shows: processes, hardware, app history, startup apps, users, services |
 | `taskman/actions.rs`, `tray.rs`, `mod.rs` | What it does to them, its notification icon, sampling and the single instance |
+
+## Extract here (smart)
+
+Right-clicking archives offers "Extract here (smart)", after the Files app,
+for .zip .msix .appx .msixbundle .appxbundle .7z .rar .tar .mcpack .mcworld
+.mrpack .jar .gz and .lzh. If everything in the archive is in one folder, or
+is one file, that goes beside the archive; otherwise it goes into a new folder
+named after the archive. Nothing is written over: a name that is taken gets
+" (2)". Extracted files keep the archive's mark of the web.
+
+- Each archive has a process of its own (`oxide.exe --extract`), up to four
+  work at once, and they go on when the window closes. Their records are in
+  `extract\` in the data folder; every window shows them. Finished ones are
+  cleared when Oxide starts with no other window open.
+- The panel takes the place of the details pane. It opens when an extraction
+  starts and closes once all are done without an error. The Details button
+  brings the pane back.
+- The ring left of the Details button (in the tab strip for tabs without a
+  command bar) shows overall progress by size and, inside, the archive that is
+  furthest. It stays while anything is listed; clicking it shows or hides the
+  panel.
+- The X of a running extraction cancels it. Files already extracted stay, the
+  unfinished one is deleted.
+
+`assets/7z.dll` is 7-Zip 26.00's library by Igor Pavlov (GNU LGPL, with the
+unRAR restriction: `assets/7z-license.txt`).
 
 ## App icon menu
 
@@ -135,8 +164,7 @@ terminal tab.
 
 `assets/terminal-defaults.json` holds Windows Terminal's built-in profiles and
 colour schemes, from its `defaults.json` (MIT licence, Copyright (c) Microsoft
-Corporation). The icons are drawn by `assets/icon.py` and
-`assets/terminal_icon.py`.
+Corporation). The icons are drawn by `assets/icon.py`.
 
 ## Task Manager
 

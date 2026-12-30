@@ -8,7 +8,7 @@ use crate::taskman;
 use crate::term::page::{Page, Pg};
 use crate::term::{Spec as TermSpec, Terminal};
 use crate::theme::Theme;
-use crate::window::App;
+use crate::window::{App, ICON_FILES, ICON_NOTE, ICON_SETTINGS, ICON_TASKMAN, ICON_TERMINAL, own_icon};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
@@ -120,7 +120,7 @@ impl Tab {
             id,
             kind: Kind::Folder,
             title: RefCell::new(place.title()),
-            icon: RefCell::new(place.small_icon().map(Rc::new)),
+            icon: RefCell::new(own_icon(ICON_FILES)),
             browser: RefCell::new(None),
             cookie: Cell::new(0),
             place: RefCell::new(place),
@@ -142,9 +142,14 @@ impl Tab {
             Kind::Folder => place.title(),
         };
         let icon = match &kind {
-            Kind::Doc(d) => d.path.borrow().as_ref().and_then(|p| Pidl::parse(&p.to_string_lossy()).ok()).and_then(|p| p.small_icon()).map(Rc::new),
-            Kind::Terminal(_) => crate::window::terminal_icon(),
-            _ => None,
+            Kind::Doc(d) => {
+                let file = d.path.borrow().as_ref().and_then(|p| Pidl::parse(&p.to_string_lossy()).ok()).and_then(|p| p.small_icon()).map(Rc::new);
+                file.or_else(|| own_icon(ICON_NOTE))
+            }
+            Kind::Terminal(_) => own_icon(ICON_TERMINAL),
+            Kind::Settings(_) => own_icon(ICON_SETTINGS),
+            Kind::TaskMan(_) => own_icon(ICON_TASKMAN),
+            Kind::Folder => own_icon(ICON_FILES),
         };
         Tab { kind, title: RefCell::new(title), icon: RefCell::new(icon), ..Tab::new(id, place) }
     }

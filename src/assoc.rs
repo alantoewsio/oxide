@@ -21,6 +21,8 @@ use windows::core::*;
 pub const COPY_OPEN: usize = 0x4F58_4454;
 /// The same for places: folders and `oxide:` tabs.
 const COPY_PLACES: usize = 0x4F58_4455;
+/// Asks for the tab that has a folder open.
+const COPY_SHOW: usize = 0x4F58_4456;
 pub const PROG_TEXT: &str = "Oxide.Text";
 pub const PROG_MARKDOWN: &str = "Oxide.Markdown";
 pub const PROG_NEW_TAB: &str = "Oxide.NewTab";
@@ -74,12 +76,13 @@ pub fn register() {
     let open = format!("\"{exe}\" \"%1\"");
     let tab = format!("\"{exe}\" --tab \"%1\"");
     let icon = format!("\"{exe}\",0");
+    let note = format!("\"{exe}\",-{}", crate::window::ICON_NOTE);
     let classes = r"Software\Classes";
     for (prog, name) in [(PROG_TEXT, "Text document"), (PROG_MARKDOWN, "Markdown document")] {
         let k = format!(r"{classes}\{prog}");
         set(&k, None, name);
         set(&k, Some("FriendlyTypeName"), name);
-        set(&format!(r"{k}\DefaultIcon"), None, &icon);
+        set(&format!(r"{k}\DefaultIcon"), None, &note);
         set(&format!(r"{k}\shell\open"), Some("FriendlyAppName"), "Oxide");
         set(&format!(r"{k}\shell\open\command"), None, &open);
     }
@@ -270,6 +273,18 @@ fn hand_over(tag: usize, text: String) -> bool {
         }
     }
     false
+}
+/// Asks the other Oxide windows whether one has this folder open; that one
+/// comes forward with it.
+pub fn show_elsewhere(folder: &str) -> bool {
+    hand_over(COPY_SHOW, folder.into())
+}
+/// Reads a WM_COPYDATA message from `show_elsewhere`.
+pub fn asked_to_show(l: LPARAM) -> Option<String> {
+    unsafe {
+        let c = &*(l.0 as *const COPYDATASTRUCT);
+        (c.dwData == COPY_SHOW && !c.lpData.is_null()).then(|| String::from_utf16_lossy(std::slice::from_raw_parts(c.lpData as *const u16, c.cbData as usize / 2)))
+    }
 }
 /// Reads a WM_COPYDATA message from `forward` or `forward_places`.
 pub fn received(l: LPARAM) -> Option<Vec<Incoming>> {

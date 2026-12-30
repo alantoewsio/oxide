@@ -6,6 +6,7 @@ mod context;
 mod dnd;
 mod doc;
 mod ext;
+mod extract;
 mod gfx;
 mod jump;
 mod menu;
@@ -30,6 +31,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 fn main() {
+    // Extracting an archive (extract/mod.rs). It has no window to bring back.
+    let a: Vec<String> = std::env::args().take(4).collect();
+    if let [_, what, id, archive] = a.as_slice()
+        && what == "--extract"
+    {
+        return extract::work(id, archive);
+    }
     session::guard();
     if let Err(e) = start() {
         session::log(&format!("startup: {e}"));

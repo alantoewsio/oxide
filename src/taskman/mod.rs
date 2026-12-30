@@ -1,7 +1,7 @@
 //! Task Manager as a tab: the pages, columns, order, groups and menus of
 //! Windows 11's own (docs/evidence.md), with Oxide's window around them.
 mod actions;
-mod dialogs;
+pub mod dialogs;
 mod hw;
 mod lists;
 mod nt;

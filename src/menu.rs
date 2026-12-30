@@ -293,7 +293,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            WM_GETOBJECT => match crate::uia::get_object(h, w, l, true) {
+            WM_GETOBJECT => match crate::uia::get_object(h, w, l, crate::uia::Of::Menu) {
                 Some(r) => r,
                 None => DefWindowProcW(h, m, w, l),
             },

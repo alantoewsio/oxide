@@ -1,5 +1,5 @@
 """Writes THIRD-PARTY-NOTICES.txt for the installer: Windows Terminal's
-defaults (embedded in oxide.exe) and every crate linked into it, with the
+defaults (embedded in oxide.exe), 7-Zip's library (7z.dll) and every crate linked into it, with the
 licence texts they come with.
 
     cargo metadata --format-version 1 | python installer/notices.py OUT
@@ -65,6 +65,11 @@ def main():
         "",
         "=" * 78,
         MIT_WT,
+        "=" * 78,
+        "7-Zip 26.00 (https://www.7-zip.org), as 7z.dll, unmodified.",
+        "Its source code: https://github.com/ip7z/7zip",
+        "",
+        (pathlib.Path(__file__).parent.parent / "assets" / "7z-license.txt").read_text(encoding="utf-8"),
     ]
     for p in linked(meta):
         out += ["=" * 78, f"{p['name']} {p['version']}  ({p.get('license') or 'see below'})"]
