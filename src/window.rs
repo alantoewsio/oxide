@@ -779,7 +779,6 @@ impl App {
             t.view.set(view);
             t.apply_flags();
         }
-        crate::tab::view_theme(&self.theme.get(), view);
         unsafe {
             let _ = SetWindowSubclass(view, Some(view_proc), 1, id as usize);
         }
@@ -2201,8 +2200,9 @@ impl App {
             t.apply_window(self.hwnd());
             self.control_theme();
             self.extracts.repaint();
+            let views: Vec<HWND> = self.tabs.borrow().iter().filter(|t| t.is_folder()).filter_map(|t| t.window()).collect();
+            t.recolour_views(&views);
             for tab in self.tabs.borrow().iter() {
-                t.apply_control(tab.view.get());
                 if let Some(p) = tab.page() {
                     p.theme_changed();
                 }
