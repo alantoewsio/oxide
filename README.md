@@ -23,7 +23,7 @@ with a Start menu entry. The C runtime is linked in (`.cargo/config.toml`),
 so nothing else is needed but `7z.dll`, which goes beside `oxide.exe` (the
 build puts it there). `installer/notices.py` writes the licences of
 everything built into `oxide.exe` to `THIRD-PARTY-NOTICES.txt`, which is
-installed beside it. Uninstalling also removes Oxide's file type
+installed beside it with `LICENSE.txt`. Uninstalling also removes Oxide's file type
 registration.
 
 ## How it works
@@ -43,9 +43,11 @@ handling, session handling and crash recovery.
 | `menu.rs`, `gfx.rs`, `theme.rs` | Menu windows, Direct2D painting, colours |
 | `search.rs` | Search text to results folder |
 | `dnd.rs` | Dropping on tabs and breadcrumbs |
-| `session.rs` | Saved state, log, crash recovery |
+| `session.rs` | The windows that were open, saved and brought back; log, crash recovery |
+| `leave.rs` | Closing a window or all of Oxide: the dialog and the waiting |
 | `extract/mod.rs`, `sevenzip.rs` | Extracting archives: the process that does it, its record, 7-Zip's library |
 | `extract/panel.rs` | The extraction panel and the progress ring |
+| `update/mod.rs`, `page.rs`, `notes.rs` | Looking for a new release and installing it, the "Update Available" tab, release notes from Markdown |
 | `uia.rs` | Accessibility for the parts Oxide draws |
 | `doc.rs`, `text.rs` | Editor tabs (RichEdit), encodings, line endings, Markdown styling |
 | `spell.rs` | Suggestions and autocorrect from the Windows spell checker |
@@ -53,6 +55,7 @@ handling, session handling and crash recovery.
 | `assoc.rs` | File type registration, default-app check, New Tab verb, hand-over to a running window, web search |
 | `jump.rs` | The taskbar button's right-click menu |
 | `term/` | Terminal tabs: ConPTY and VT parsing (`alacritty_terminal`), Direct2D drawing, keys |
+| `term/keep.rs`, `run.rs` | What a terminal keeps for the next start; the programs, folder and environment of a shell |
 | `term/config.rs` | Windows Terminal's profiles, schemes and settings, with Oxide's layer on top |
 | `term/pwsh.rs` | Installed and newest PowerShell, install and update through winget |
 | `term/page.rs` | The Settings tab: its menu and the terminal pages |
@@ -92,6 +95,53 @@ Clicking the Oxide icon in front of the first tab offers a new window of each
 kind: File Explorer, Terminal (the default profile), Text document, Task
 Manager and Settings. The window opens with that one tab. There is still only
 one Task Manager: if a window already has it, that window comes forward.
+"Exit Oxide" closes every window; all of them come back at the next start.
+
+## Closing and starting again
+
+Oxide starts with every window that was open when it was last closed, each
+with its place and tabs. Opening a file or folder shows that as well. Every
+window is a process with a file of its own in `open\` in the data folder.
+
+- Closing one of several windows closes it for good. Closing the last window,
+  or "Exit Oxide", closes Oxide, and what was open comes back.
+- If there are unsaved changes, one dialog lists the files with their first
+  lines and where each would be saved. Ticked files are saved; the button
+  says what happens to the others: discard them, or keep them for later.
+- A document without a name is offered one from its first words, in Documents.
+  Without any words a name has to be chosen before it can be saved.
+- Unsaved changes are written to `docs\` in the data folder every second.
+  Windows shutting down, a crash or an update keep them without asking.
+- If a file was changed by another program while its unsaved changes waited,
+  Oxide says so and asks before it saves over the file.
+- "When Oxide starts" in Settings can be set to start fresh. Unsaved changes
+  come back even then.
+
+With `OXIDE_DATA_DIR` set, Oxide keeps everything in that folder and leaves
+file types and the taskbar menu alone, for tests and trials.
+
+## Updates
+
+An installed Oxide asks GitHub for the newest release when it starts (unless
+the last answer is less than an hour old) and once a day while it runs. A new
+one shows a red "Update Available" tab at the right edge in every window. It
+never comes forward by itself.
+
+- The tab shows the release's notes and the Update button, which downloads
+  the installer, checks it against the SHA-256 on GitHub and runs it. Every
+  window closes for that and opens again as it was. If the installer fails,
+  the old version comes back and says so.
+- Unsaved changes are kept without asking. If programs run in terminals, Oxide
+  asks whether to end them or wait. It waits for archives being extracted.
+- Closing the tab hides it in every window until Oxide starts again; "Skip
+  this version" hides it until there is a newer one.
+- Settings, About has the version, "Check now" and the switch for automatic
+  checks.
+
+Copies that weren't installed check only when asked to, but for
+`OXIDE_UPDATE_CHECK=1`. `OXIDE_UPDATE_URL` takes the place of GitHub's address
+for the newest release. Both are meant for testing. Why it works this way is
+in [docs/adr/0001-updates.md](docs/adr/0001-updates.md).
 
 ## Taskbar menu
 
@@ -131,9 +181,6 @@ oxide.exe --assoc-report     # handlers Windows lists, written to assoc-report.t
   "Open with" submenu can't be given that entry by an unpackaged app: the
   compact menu takes only packaged `IExplorerCommand` handlers, and
   "Open with" lists one entry per program, in an order Windows decides.
-- Unsaved work is kept in `docs\` in the data folder every second. With
-  "Continue previous session" a new window brings back what closed or crashed
-  windows left.
 - "Search the web" and "Define" use the default browser's own engine
   (Firefox `-search`, Chromium browsers `"? words"`), or the engine chosen in
   Settings.
@@ -161,6 +208,21 @@ pages goes to `terminal.json` in Oxide's folder, which has the same layout
 and is laid over it. The PowerShell page compares the installed PowerShell 7
 with the newest release on GitHub and installs or updates it with winget in a
 terminal tab.
+
+Terminals that were open come back with their text, their folder and, for
+cmd and PowerShell, the environment variables that were changed in them. The
+shell is a new one, so its own variables, functions and aliases are gone.
+
+- PowerShell, Git Bash and WSL tell their folder through a prompt hook, which
+  Oxide passes when it starts them. No profile file is changed, and a profile
+  with a command of its own in its command line is left as it is.
+- Text and environment are in `terms\` in the data folder, encrypted for the
+  Windows account and saved every ten seconds. Closing a tab deletes its file.
+  "Restore terminal contents" on the Startup page turns this off.
+- Closing a tab, a window or Oxide while programs run in terminals asks first
+  and names them. For a window or all of Oxide each tab can be closed or
+  waited for; a bar at the bottom shows what Oxide waits for. In WSL only
+  programs that take the whole screen are noticed.
 
 `assets/terminal-defaults.json` holds Windows Terminal's built-in profiles and
 colour schemes, from its `defaults.json` (MIT licence, Copyright (c) Microsoft
@@ -195,3 +257,8 @@ theme; both are meant for testing.
 
 What was taken from the real Explorer, and what differs, is in
 [docs/evidence.md](docs/evidence.md).
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). What is built into Oxide keeps its own licences,
+listed in the `THIRD-PARTY-NOTICES.txt` beside an installed copy.

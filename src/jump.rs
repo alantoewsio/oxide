@@ -25,6 +25,9 @@ const ENTRIES: [(&str, &str, &str, usize); 4] = [
 /// Writes the menu, on a thread of its own: Windows keeps it on disk, and no
 /// window waits for that.
 pub fn refresh() {
+    if crate::shell::apart() {
+        return;
+    }
     let _ = std::thread::Builder::new().name("oxide-jump-list".into()).spawn(|| unsafe {
         if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
             return;

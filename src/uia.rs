@@ -3,7 +3,7 @@
 //! file view and navigation pane bring their own accessibility.
 #![allow(non_upper_case_globals)] // Windows names its constants this way.
 use crate::shell::Sta;
-use crate::{extract, menu, window};
+use crate::{extract, leave, menu, window};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
@@ -28,6 +28,10 @@ pub enum Of {
     Main,
     Menu,
     Extraction,
+    /// The dialog before closing, and the bar while waiting.
+    Leave,
+    LeaveBar,
+    Update,
 }
 
 fn elements(h: HWND, of: Of) -> Vec<El> {
@@ -38,6 +42,9 @@ fn elements(h: HWND, of: Of) -> Vec<El> {
             all.map(|s| El { name: s.name, key: s.index, kind: UIA_MenuItemControlTypeId, rect: s.rect, enabled: s.enabled, checked: s.checked }).collect()
         }
         Of::Extraction => extract::panel::elements(),
+        Of::Leave => leave::elements(h, false),
+        Of::LeaveBar => leave::elements(h, true),
+        Of::Update => crate::update::page::elements(),
     }
 }
 

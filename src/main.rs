@@ -9,6 +9,7 @@ mod ext;
 mod extract;
 mod gfx;
 mod jump;
+mod leave;
 mod menu;
 mod prefs;
 mod search;
@@ -22,6 +23,7 @@ mod term;
 mod text;
 mod theme;
 mod uia;
+mod update;
 mod window;
 
 use windows::Win32::Foundation::HWND;
@@ -37,6 +39,10 @@ fn main() {
         && what == "--extract"
     {
         return extract::work(id, archive);
+    }
+    // Installing an update (update/mod.rs), as a copy of this program.
+    if a.get(1).is_some_and(|x| x == update::HELPER) {
+        return update::helper(&std::env::args().skip(2).collect::<Vec<_>>());
     }
     session::guard();
     if let Err(e) = start() {
@@ -62,7 +68,9 @@ struct Args {
     new_doc: bool,
     settings: bool,
     task_manager: bool,
-    restore: bool,
+    /// `--window <id>`: a saved window to bring back.
+    window: Option<String>,
+    update_failed: Option<String>,
     register: bool,
     unregister: bool,
     report: bool,
@@ -78,7 +86,10 @@ impl Args {
                 "--new" => o.new_doc = true,
                 "--settings" => o.settings = true,
                 "--taskmgr" => o.task_manager = true,
-                "--restore" => o.restore = true,
+                "--window" => o.window = it.next(),
+                update::UPDATE_FAILED => o.update_failed = it.next(),
+                // Up to 0.1.0; every start brings the session back now.
+                "--restore" => {}
                 "--register" => o.register = true,
                 "--unregister" => o.unregister = true,
                 "--assoc-report" => o.report = true,
@@ -124,7 +135,7 @@ fn start() -> Result<()> {
             ext::verbs();
         });
 
-        let state = session::load();
+        let mut state = session::load();
         let mut a = Args::read(std::env::args().skip(1));
         // Terminal profiles and Windows Terminal's settings are read early.
         term::config::preload();
@@ -157,18 +168,58 @@ fn start() -> Result<()> {
                 return Ok(());
             }
         }
+        // Files in windows of their own, and `--new-window`, stay apart from the
+        // windows that come back.
+        let separate = a.new_window || (!a.files.is_empty() && !to_tab);
         let mut starts: Vec<window::Start> = vec![];
-        let restore = a.places.is_empty() && a.terminals.is_empty() && a.restore;
-        if restore {
-            starts.extend(state.tabs.iter().filter_map(|t| window::Start::parse(t)));
+        let mut active = 0;
+        let mut back: Vec<String> = vec![];
+        if let Some(s) = a.window.as_deref().and_then(session::take) {
+            session::become_window(a.window.clone());
+            back = s.tabs.clone();
+            state = s;
+        } else if a.window.is_some() {
+            session::become_window(None);
         } else {
+            let last = session::claim(separate);
+            if last.first {
+                let listed: Vec<String> = last.windows.iter().flat_map(|w| &w.1.tabs).filter_map(|t| t.strip_prefix(session::DOC)).map(str::to_string).collect();
+                update::fresh_start();
+                let mut docs = doc::leftovers(&listed);
+                let fresh = !settings::is(settings::STARTUP, "continue");
+                let kept = last.windows.iter().flat_map(|w| &w.1.tabs).filter(|_| !fresh).filter_map(|t| term::Spec::parse(t)?.keep);
+                term::keep::sweep(&kept.collect::<Vec<_>>());
+                if !fresh {
+                    for (i, (id, s)) in last.windows.into_iter().enumerate() {
+                        if i == 0 && !separate {
+                            back = s.tabs.clone();
+                            state = s;
+                        } else {
+                            session::spawn_saved(&id);
+                        }
+                    }
+                } else {
+                    // Starting fresh, but never without the unsaved work.
+                    docs.extend(doc::unsaved(listed));
+                    last.windows.iter().for_each(|w| session::drop_window(&w.0));
+                }
+                back.extend(docs.iter().map(|g| format!("{}{g}", session::DOC)));
+            }
+        }
+        for (i, t) in back.iter().enumerate() {
+            if i == state.active {
+                active = starts.len();
+            }
+            starts.extend(window::Start::parse(t));
+        }
+        active = active.min(starts.len().saturating_sub(1));
+        let restore = !starts.is_empty();
+        // What was asked for comes in front of what is brought back.
+        if !a.places.is_empty() || !a.terminals.is_empty() {
+            active = starts.len();
             starts.extend(a.places.iter().filter_map(|p| window::Start::parse(p)));
             starts.extend(a.terminals.iter().cloned().map(window::Start::Terminal));
-        }
-        let mut active = if restore { state.active.min(starts.len().saturating_sub(1)) } else { 0 };
-        // A window started on its own (not handed a ghost) picks up the last session.
-        if a.ghosts.is_empty() && !a.new_window {
-            starts.extend(doc::orphans().into_iter().map(|g| window::Start::Doc(doc::Spec { ghost: Some(g), ..Default::default() })));
+            active = active.min(starts.len().saturating_sub(1));
         }
         for g in &a.ghosts {
             active = starts.len();
@@ -201,11 +252,15 @@ fn start() -> Result<()> {
             && !restore
             && taskman::elsewhere(HWND::default(), taskman::page_code(Some(*p)))
         {
+            session::forget();
             OleUninitialize();
             return Ok(());
         }
         let app = window::App::start(starts, active, &state)?;
         jump::refresh();
+        if let Some(code) = &a.update_failed {
+            update::report_failure(app, code);
+        }
 
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {

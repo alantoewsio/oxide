@@ -40,6 +40,7 @@ pub enum Pg {
     Defaults,
     Profile(String),
     PowerShell,
+    About,
 }
 impl Pg {
     pub fn parse(s: &str) -> Pg {
@@ -52,6 +53,7 @@ impl Pg {
             "actions" => Pg::Actions,
             "defaults" => Pg::Defaults,
             "powershell" => Pg::PowerShell,
+            "about" => Pg::About,
             s if s.starts_with('{') => Pg::Profile(s.to_string()),
             _ => Pg::Editor,
         }
@@ -62,6 +64,7 @@ impl Pg {
             Pg::Editor => Some(Section::Editor),
             Pg::Browsing => Some(Section::Browsing),
             Pg::TaskManager => Some(Section::TaskManager),
+            Pg::About => Some(Section::About),
             _ => None,
         }
     }
@@ -227,11 +230,14 @@ impl Page {
             Pg::Editor => "editor".into(),
             Pg::Browsing => "browsing".into(),
             Pg::TaskManager => "taskmgr".into(),
+            Pg::About => "about".into(),
         };
         format!("oxide:settings|{id}")
     }
     pub fn destroy(&self) {
-        if let Some(p) = self.prefs.borrow_mut().take() {
+        // Not in the condition: the window asks for it while it goes away.
+        let prefs = self.prefs.borrow_mut().take();
+        if let Some(p) = prefs {
             p.destroy();
         }
         unsafe {
@@ -295,7 +301,7 @@ impl Page {
         *self.nav.borrow_mut() = self.nav_items(&s);
         let pg = self.pg.borrow().clone();
         let rows = match &pg {
-            Pg::Editor | Pg::Browsing | Pg::TaskManager => vec![],
+            Pg::Editor | Pg::Browsing | Pg::TaskManager | Pg::About => vec![],
             Pg::Startup => self.startup_rows(&s),
             Pg::Interaction => self.interaction_rows(&s),
             Pg::Schemes => self.scheme_list(&s),
@@ -394,6 +400,7 @@ impl Page {
             })),
             header: false,
         });
+        v.push(n("About", '\u{E946}', Pg::About));
         v
     }
 
@@ -483,6 +490,19 @@ impl Page {
         let a = self.app;
         let mut v = vec![
             self.choice(s, Scope::Global, "defaultProfile", "Default profile", &def, opts).help("The profile that opens when you open a terminal"),
+            Row::new(
+                "Restore terminal contents",
+                Kind::Toggle {
+                    on: crate::settings::on(crate::settings::TERM_KEEP),
+                    set: Rc::new(|v| {
+                        crate::settings::set_bool(crate::settings::TERM_KEEP, v);
+                        if let Some(p) = page() {
+                            p.changed();
+                        }
+                    }),
+                },
+            )
+            .help("Reopened terminals show their earlier text and get their environment back. It is kept encrypted for your account"),
             Row::new("Settings", Kind::Header),
         ];
         match &s.wt_file {
@@ -675,7 +695,7 @@ impl Page {
                     act: Rc::new(move || match pwsh::install_command(installed.is_some()) {
                         Some(cmd) => {
                             let title = if installed.is_some() { "Updating PowerShell" } else { "Installing PowerShell" };
-                            a.open_terminal(Spec { command: Some(cmd), title: Some(title.into()), dir: None, profile: None }, true);
+                            a.open_terminal(Spec { command: Some(cmd), title: Some(title.into()), ..Default::default() }, true);
                         }
                         None => {
                             crate::context::run(a.hwnd(), pwsh::DOWNLOAD_PAGE, "", None);
@@ -963,6 +983,7 @@ impl Page {
             Pg::Editor => "Editor".into(),
             Pg::Browsing => "File browsing".into(),
             Pg::TaskManager => "Task Manager".into(),
+            Pg::About => "About".into(),
             Pg::Startup => "Startup".into(),
             Pg::Interaction => "Interaction".into(),
             Pg::Schemes => "Color schemes".into(),

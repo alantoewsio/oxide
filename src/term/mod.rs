@@ -3,9 +3,11 @@
 //! text is drawn with Direct2D and DirectWrite as Windows Terminal draws it.
 pub mod config;
 pub mod json;
+pub mod keep;
 pub mod keys;
 pub mod page;
 pub mod pwsh;
+pub mod run;
 
 use crate::window::App;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -21,10 +23,11 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, NamedColor,
 use config::{Profile, Scheme};
 use keys::Mods;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -42,6 +45,7 @@ use windows::core::*;
 /// Posted by the terminal's threads when there is something new to show.
 const WM_TERM: u32 = WM_APP + 40;
 const T_BLINK: usize = 1;
+const T_KEEP: usize = 2;
 
 /// What a terminal tab runs. Saved with the session, except for one-off
 /// commands such as an installer.
@@ -53,6 +57,8 @@ pub struct Spec {
     /// Replaces the profile's command line.
     pub command: Option<String>,
     pub title: Option<String>,
+    /// What the tab had when it was last open (keep.rs).
+    pub keep: Option<String>,
 }
 impl Spec {
     pub const PREFIX: &'static str = "oxide:terminal";
@@ -60,14 +66,18 @@ impl Spec {
         if self.command.is_some() {
             return None;
         }
-        Some(format!("{}|{}|{}", Spec::PREFIX, self.profile.as_deref().unwrap_or(""), self.dir.as_deref().unwrap_or("")))
+        let keep = self.keep.as_ref().map(|k| format!("#{k}")).unwrap_or_default();
+        Some(format!("{}{keep}|{}|{}", Spec::PREFIX, self.profile.as_deref().unwrap_or(""), self.dir.as_deref().unwrap_or("")))
     }
     pub fn parse(s: &str) -> Option<Spec> {
         let rest = s.strip_prefix(Spec::PREFIX)?;
-        let rest = rest.strip_prefix('|').unwrap_or(rest);
+        let (keep, rest) = match rest.strip_prefix('#') {
+            Some(r) => r.split_once('|').unwrap_or((r, "")),
+            None => ("", rest.strip_prefix('|').unwrap_or(rest)),
+        };
         let mut parts = rest.splitn(2, '|');
         let some = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_string);
-        Some(Spec { profile: some(parts.next()), dir: some(parts.next()), ..Default::default() })
+        Some(Spec { profile: some(parts.next()), dir: some(parts.next()), keep: Some(keep.to_string()).filter(|k| keep::valid(k)), ..Default::default() })
     }
 }
 
@@ -142,6 +152,25 @@ pub struct Terminal {
     dragging: Cell<bool>,
     click: Cell<Option<Click>>,
     rt: RefCell<Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>>,
+    /// The shell, and what kind it is.
+    pid: Cell<u32>,
+    shell: Cell<run::Shell>,
+    told: Arc<Mutex<keep::Told>>,
+    /// The shell's folder when last seen.
+    dir: RefCell<Option<String>>,
+    keep: RefCell<Option<String>>,
+    /// Variables that were changed before the last restart.
+    back: RefCell<keep::Changes>,
+    /// The environment at the first prompt; what differs later was changed.
+    base: RefCell<Option<BTreeMap<String, String>>>,
+    /// Something was shown since the contents were saved.
+    fresh: Cell<bool>,
+    kept_at: Cell<Instant>,
+    /// Brought back, and nothing typed yet.
+    untouched: Cell<bool>,
+    /// The old text shows above the new shell, which starts on an empty
+    /// screen: the size of the history then, and how far the view is moved.
+    above: Cell<Option<(usize, usize)>>,
 }
 
 thread_local! {
@@ -242,6 +271,7 @@ impl Terminal {
         let cfg = term_config(&s, &profile);
         let term = Term::new(cfg, &Size { cols: 80, lines: 24 }, proxy.clone());
         let title = spec.title.clone().or_else(|| profile.str("tabTitle").map(str::to_string)).unwrap_or_else(|| profile.name.clone());
+        let (dir, keep) = (spec.dir.clone(), spec.keep.clone());
         let t = Rc::new(Terminal {
             hwnd: Cell::new(hwnd),
             app,
@@ -265,9 +295,24 @@ impl Terminal {
             dragging: Cell::new(false),
             click: Cell::new(None),
             rt: RefCell::new(None),
+            pid: Cell::new(0),
+            shell: Cell::new(run::Shell::Other),
+            told: Default::default(),
+            dir: RefCell::new(dir),
+            keep: RefCell::new(keep),
+            back: Default::default(),
+            base: Default::default(),
+            fresh: Cell::new(false),
+            kept_at: Cell::new(Instant::now()),
+            untouched: Cell::new(false),
+            above: Cell::new(None),
         });
         ALL.with(|a| a.borrow_mut().push((hwnd.0 as isize, Rc::downgrade(&t))));
         t.layout();
+        t.bring_back();
+        unsafe {
+            SetTimer(Some(hwnd), T_KEEP, 2000, None);
+        }
         if let Err(e) = t.spawn() {
             t.feed(&format!("\x1b[0m[error {:#010x} when launching `{}']\r\n{}\r\n", e.raw_os_error().unwrap_or(0), t.command(), e));
             t.exited.set(true);
@@ -296,8 +341,9 @@ impl Terminal {
     fn spawn(&self) -> std::io::Result<()> {
         let p = self.profile.borrow().clone();
         let mut cmd = self.command();
-        let mut dir = self.spec.dir.clone().or_else(|| p.starting_directory());
-        let wsl = cmd.trim_start_matches('"').to_ascii_lowercase().starts_with("wsl");
+        let mut dir = self.dir.borrow().clone().or_else(|| p.starting_directory());
+        let shell = run::shell_of(&cmd);
+        let wsl = shell == run::Shell::Wsl;
         if dir.as_deref() == Some("~") {
             if wsl {
                 cmd += " --cd ~";
@@ -308,9 +354,17 @@ impl Terminal {
         let mut env = std::collections::HashMap::new();
         env.insert("WT_SESSION".to_string(), config::new_guid().trim_matches(['{', '}']).to_string());
         env.insert("WT_PROFILE_ID".to_string(), p.guid.clone());
+        // One-off commands run as they are.
+        if self.spec.command.is_none() {
+            keep::hook(shell, &mut cmd, &mut env, &self.back.borrow(), self.spec.keep.is_some());
+        }
         let opts = tty::Options { shell: Some(tty::Shell::new(cmd, vec![])), working_directory: dir, drain_on_exit: true, env, escape_args: false };
         let pty = tty::new(&opts, self.window_size(), 0)?;
-        let el = EventLoop::new(self.term.clone(), self.proxy.clone(), pty, true, false)?;
+        self.pid.set(pty.child_watcher().pid().map_or(0, |p| p.get()));
+        self.shell.set(shell);
+        *self.told.lock().unwrap() = Default::default();
+        *self.base.borrow_mut() = None;
+        let el = EventLoop::new(self.term.clone(), self.proxy.clone(), keep::Tap::new(pty, self.told.clone()), true, false)?;
         *self.tx.borrow_mut() = Some(el.channel());
         self.exited.set(false);
         el.spawn();
@@ -326,6 +380,138 @@ impl Terminal {
         self.invalidate();
     }
 
+    // ----- closing and coming back -----
+
+    /// The programs that would end with this tab. In WSL only one that has
+    /// the whole screen can be seen.
+    pub fn programs(&self) -> Vec<String> {
+        if self.pid.get() == 0 || self.exited.get() {
+            return vec![];
+        }
+        if self.shell.get() == run::Shell::Wsl {
+            let full = self.term.lock().mode().contains(TermMode::ALT_SCREEN);
+            return if full { vec!["a full-screen program".into()] } else { vec![] };
+        }
+        run::programs(self.pid.get(), self.shell.get() == run::Shell::Other)
+    }
+    /// How the tab opens again: with the folder the shell is in now.
+    pub fn spec_now(&self) -> Spec {
+        if self.spec.command.is_some() {
+            return self.spec.clone();
+        }
+        let told = self.told.lock().unwrap().dir.clone();
+        let quiet = self.pid.get() == 0 || self.exited.get() || matches!(self.shell.get(), run::Shell::PowerShell | run::Shell::Pwsh | run::Shell::Wsl);
+        let seen = told.or_else(|| if quiet { None } else { run::inside(self.pid.get()).map(|i| i.0) });
+        if seen.is_some() {
+            *self.dir.borrow_mut() = seen;
+        }
+        let guid = self.profile.borrow().guid.clone();
+        Spec { profile: Some(guid).filter(|g| !g.is_empty()).or(self.spec.profile.clone()), dir: self.dir.borrow().clone(), keep: self.keep.borrow().clone(), title: self.spec.title.clone(), command: None }
+    }
+    /// Saves the text and the changed variables for the next start.
+    pub fn keep(&self) {
+        // After `end` it was saved already.
+        if self.spec.command.is_some() || self.ended() {
+            return;
+        }
+        if !crate::settings::on(crate::settings::TERM_KEEP) {
+            if let Some(id) = self.keep.take() {
+                keep::forget(&id);
+            }
+            return;
+        }
+        self.fresh.set(false);
+        self.kept_at.set(Instant::now());
+        // Nothing was done since it came back: no need for a second prompt.
+        if self.untouched.get() {
+            return;
+        }
+        let mut env = self.back.borrow().clone();
+        if let Some(base) = &*self.base.borrow()
+            && !self.exited.get()
+            && let Some((_, now)) = run::inside(self.pid.get())
+        {
+            env.extend(now.iter().filter(|(k, v)| base.get(*k) != Some(v)).map(|(k, v)| (k.clone(), Some(v.clone()))));
+            env.extend(base.keys().filter(|k| !now.contains_key(*k)).map(|k| (k.clone(), None)));
+        }
+        let id = self.keep.borrow_mut().get_or_insert_with(crate::session::new_id).clone();
+        let text = keep::dump(&mut self.term.lock());
+        keep::save(&id, &keep::Kept { text, env });
+    }
+    /// Every two seconds; a crash loses at most the last ten.
+    fn keep_soon(&self) {
+        if self.pid.get() == 0 || self.spec.command.is_some() {
+            return;
+        }
+        if self.base.borrow().is_none() && self.shell.get() == run::Shell::Cmd && self.programs().is_empty() {
+            *self.base.borrow_mut() = run::inside(self.pid.get()).map(|i| i.1);
+        }
+        if self.fresh.get() && self.kept_at.get().elapsed() >= Duration::from_secs(10) {
+            self.keep();
+            self.app.tab_changed_any();
+        }
+    }
+    /// Ends the shell before the window closes, and says so.
+    pub fn end(&self) {
+        self.keep();
+        if let Some(tx) = self.tx.borrow_mut().take() {
+            let _ = tx.send(Msg::Shutdown);
+        }
+        self.exited.set(true);
+        self.pid.set(0);
+        self.feed("\x1b[0m\r\n[ended, because Oxide is about to close]\r\n");
+    }
+    pub fn ended(&self) -> bool {
+        self.pid.get() == 0 && self.exited.get()
+    }
+    fn bring_back(&self) {
+        let id = self.keep.borrow().clone().filter(|_| crate::settings::on(crate::settings::TERM_KEEP));
+        let Some(k) = id.and_then(|id| keep::load(&id)) else { return };
+        *self.back.borrow_mut() = k.env;
+        self.untouched.set(true);
+        if k.text.is_empty() {
+            return;
+        }
+        self.feed(&k.text);
+        // All of it moves above the screen: the new shell believes that its
+        // screen is empty.
+        let (row, lines) = {
+            let t = self.term.lock();
+            let c = t.grid().cursor.point;
+            (c.line.0 as usize + (c.column.0 > 0) as usize, t.screen_lines())
+        };
+        self.feed(&format!("\x1b[0m\x1b[{lines};1H{}\x1b[H", "\n".repeat(row)));
+        let hist = self.term.lock().grid().history_size();
+        self.above.set(Some((hist, 0)));
+        self.show_above(true);
+    }
+    /// Keeps the old text in view right above the new shell's, until that
+    /// fills the screen or clears it. Unless `force`, a user who has scrolled
+    /// is left alone.
+    fn show_above(&self, force: bool) {
+        let Some((hist, at)) = self.above.get() else { return };
+        let mut t = self.term.lock();
+        let now = t.grid().display_offset();
+        if t.mode().contains(TermMode::ALT_SCREEN) || t.grid().history_size() != hist {
+            self.above.set(None);
+            if now == at || force {
+                t.scroll_display(Scroll::Bottom);
+            }
+            return;
+        }
+        if now != at && !force {
+            return;
+        }
+        let (rows, cols) = (t.screen_lines() as i32, t.columns());
+        let used = (0..rows).rev().find(|l| (0..cols).any(|c| !matches!(t.grid()[Line(*l)][Column(c)].c, ' ' | '\0'))).unwrap_or(0).max(t.grid().cursor.point.line.0);
+        let want = hist.min((rows - 1 - used).max(0) as usize);
+        // Scrolling sends an event, which leads here again.
+        if want != now {
+            t.scroll_display(Scroll::Delta(want as i32 - now as i32));
+        }
+        self.above.set(Some((hist, want)));
+    }
+
     pub fn send(&self, bytes: Vec<u8>) {
         if bytes.is_empty() {
             return;
@@ -336,6 +522,7 @@ impl Terminal {
     }
     /// Typing returns to the newest output and ends a selection.
     fn typed(&self, bytes: Vec<u8>) {
+        self.untouched.set(false);
         {
             let mut t = self.term.lock();
             if self.profile.borrow().flag("snapOnInput") {
@@ -343,6 +530,7 @@ impl Terminal {
             }
             t.selection = None;
         }
+        self.show_above(true);
         self.blink.set(true);
         self.restart_blink();
         self.send(bytes);
@@ -421,6 +609,9 @@ impl Terminal {
         if (cols, lines) != self.grid.get() {
             self.grid.set((cols, lines));
             self.term.lock().resize(Size { cols, lines });
+            if self.above.take().is_some() {
+                self.term.lock().scroll_display(Scroll::Bottom);
+            }
             if let Some(tx) = &*self.tx.borrow() {
                 let _ = tx.send(Msg::Resize(self.window_size()));
             }
@@ -518,6 +709,12 @@ impl Terminal {
                 _ => {}
             }
         }
+        self.fresh.set(true);
+        // The first prompt: the user's profile has run.
+        if self.base.borrow().is_none() && matches!(self.shell.get(), run::Shell::PowerShell | run::Shell::Pwsh) && self.told.lock().unwrap().prompts > 0 {
+            *self.base.borrow_mut() = run::inside(self.pid.get()).map(|i| i.1);
+        }
+        self.show_above(false);
         self.invalidate();
     }
     fn child_exit(&self, code: Option<i32>) {
@@ -1012,7 +1209,7 @@ impl Terminal {
         }
         // A scroll indicator while looking back through the history.
         let hist = t.grid().history_size();
-        if offset > 0 && hist > 0 {
+        if offset > 0 && hist > 0 && self.above.get().is_none_or(|a| a.1 != offset) {
             let mut r = RECT::default();
             unsafe {
                 let _ = GetClientRect(self.hwnd(), &mut r);
@@ -1138,6 +1335,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                 t.blink.set(!t.blink.get());
                 t.invalidate();
             }
+            WM_TIMER if w.0 == T_KEEP => t.keep_soon(),
             WM_SETFOCUS => t.set_focus(true),
             WM_KILLFOCUS => t.set_focus(false),
             WM_GETDLGCODE => return LRESULT(DLGC_WANTALLKEYS as isize),
@@ -1203,6 +1401,9 @@ mod tests {
         assert_eq!(Spec::parse(&d.session().unwrap()), Some(d));
         assert_eq!(Spec { command: Some("x".into()), ..Default::default() }.session(), None);
         assert_eq!(Spec::parse(r"C:\Windows"), None);
+        let k = Spec { profile: Some("{x}".into()), dir: Some(r"C:\a|b".into()), keep: Some("18f-2a".into()), ..Default::default() };
+        assert_eq!(Spec::parse(&k.session().unwrap()), Some(k));
+        assert_eq!(Spec::parse(r"oxide:terminal#..\x||").unwrap().keep, None);
     }
     #[test]
     fn palette() {

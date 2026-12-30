@@ -8,6 +8,7 @@ use crate::taskman;
 use crate::term::page::{Page, Pg};
 use crate::term::{Spec as TermSpec, Terminal};
 use crate::theme::Theme;
+use crate::update;
 use crate::window::{App, ICON_FILES, ICON_NOTE, ICON_SETTINGS, ICON_TASKMAN, ICON_TERMINAL, own_icon};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -78,17 +79,19 @@ pub enum Kind {
     Terminal(Lazy<TermSpec, Terminal>),
     Settings(Lazy<Pg, Page>),
     TaskMan(Lazy<taskman::Tp, taskman::Page>),
+    /// A new version; the window keeps this tab apart from the others.
+    Update(Lazy<(), update::page::Page>),
 }
 
 /// A window made when its tab is first shown: what to open, and once open,
 /// the window. Restored terminals start no shell until they are looked at.
 pub struct Lazy<S, T> {
-    pub start: S,
+    pub start: RefCell<S>,
     open: RefCell<Option<Rc<T>>>,
 }
 impl<S, T> Lazy<S, T> {
     pub fn new(start: S) -> Lazy<S, T> {
-        Lazy { start, open: RefCell::new(None) }
+        Lazy { start: RefCell::new(start), open: RefCell::new(None) }
     }
     pub fn get(&self) -> Option<Rc<T>> {
         self.open.borrow().clone()
@@ -136,9 +139,10 @@ impl Tab {
     pub fn other(id: u32, kind: Kind, place: Pidl) -> Tab {
         let title = match &kind {
             Kind::Doc(d) => d.title(),
-            Kind::Terminal(l) => l.start.title.clone().unwrap_or_else(|| "Terminal".into()),
+            Kind::Terminal(l) => l.start.borrow().title.clone().unwrap_or_else(|| "Terminal".into()),
             Kind::Settings(_) => "Settings".to_string(),
             Kind::TaskMan(_) => "Task Manager".to_string(),
+            Kind::Update(_) => "Update Available".to_string(),
             Kind::Folder => place.title(),
         };
         let icon = match &kind {
@@ -149,6 +153,7 @@ impl Tab {
             Kind::Terminal(_) => own_icon(ICON_TERMINAL),
             Kind::Settings(_) => own_icon(ICON_SETTINGS),
             Kind::TaskMan(_) => own_icon(ICON_TASKMAN),
+            Kind::Update(_) => None,
             Kind::Folder => own_icon(ICON_FILES),
         };
         Tab { kind, title: RefCell::new(title), icon: RefCell::new(icon), ..Tab::new(id, place) }
@@ -168,25 +173,29 @@ impl Tab {
     pub fn taskman(&self) -> Option<Rc<taskman::Page>> {
         if let Kind::TaskMan(l) = &self.kind { l.get() } else { None }
     }
+    pub fn update(&self) -> Option<Rc<update::page::Page>> {
+        if let Kind::Update(l) = &self.kind { l.get() } else { None }
+    }
     /// The window of a terminal, settings or Task Manager tab, once it is open.
     fn pane(&self) -> Option<HWND> {
         match &self.kind {
             Kind::Terminal(l) => l.get().map(|t| t.hwnd()),
             Kind::Settings(l) => l.get().map(|p| p.hwnd()),
             Kind::TaskMan(l) => l.get().map(|p| p.hwnd()),
+            Kind::Update(l) => l.get().map(|p| p.hwnd()),
             _ => None,
         }
     }
-    /// How the tab is saved with the session: None for documents, which are
-    /// kept apart, and for a terminal that isn't kept, such as one running
-    /// an installer.
+    /// How the tab is saved with the session: None for a terminal that isn't
+    /// kept, such as one running an installer, and for an empty document.
     pub fn session(&self) -> Option<String> {
         match &self.kind {
             Kind::Folder => Some(self.search.borrow().as_ref().map_or_else(|| self.place.borrow().parsing(), |s| s.0.parsing())),
-            Kind::Doc(_) => None,
-            Kind::Terminal(l) => l.start.session(),
-            Kind::Settings(l) => Some(l.get().map_or_else(|| Page::session_of(&l.start), |p| p.session())),
-            Kind::TaskMan(l) => Some(l.get().map_or_else(|| taskman::Page::session_of(l.start), |p| p.session())),
+            Kind::Doc(d) => d.kept().then(|| format!("{}{}", crate::session::DOC, d.ghost.borrow())),
+            Kind::Terminal(l) => l.get().map_or_else(|| l.start.borrow().clone(), |t| t.spec_now()).session(),
+            Kind::Settings(l) => Some(l.get().map_or_else(|| Page::session_of(&l.start.borrow()), |p| p.session())),
+            Kind::TaskMan(l) => Some(l.get().map_or_else(|| taskman::Page::session_of(*l.start.borrow()), |p| p.session())),
+            Kind::Update(_) => None,
         }
     }
 
@@ -200,7 +209,7 @@ impl Tab {
             Kind::Doc(d) => return d.ensure(rc),
             Kind::Terminal(l) => {
                 if l.get().is_none() {
-                    let t = Terminal::open(app, self.id, l.start.clone(), app.hwnd(), rc)?;
+                    let t = Terminal::open(app, self.id, l.start.borrow().clone(), app.hwnd(), rc)?;
                     *self.title.borrow_mut() = t.title();
                     *l.open.borrow_mut() = Some(t);
                 }
@@ -208,13 +217,19 @@ impl Tab {
             }
             Kind::Settings(l) => {
                 if l.get().is_none() {
-                    *l.open.borrow_mut() = Some(Page::open(app, l.start.clone(), app.hwnd(), rc)?);
+                    *l.open.borrow_mut() = Some(Page::open(app, l.start.borrow().clone(), app.hwnd(), rc)?);
                 }
                 return Ok(());
             }
             Kind::TaskMan(l) => {
                 if l.get().is_none() {
-                    *l.open.borrow_mut() = Some(taskman::Page::open(app, l.start, app.hwnd(), rc)?);
+                    *l.open.borrow_mut() = Some(taskman::Page::open(app, *l.start.borrow(), app.hwnd(), rc)?);
+                }
+                return Ok(());
+            }
+            Kind::Update(l) => {
+                if l.get().is_none() {
+                    *l.open.borrow_mut() = Some(update::page::Page::open(app, app.hwnd(), rc)?);
                 }
                 return Ok(());
             }
@@ -246,24 +261,55 @@ impl Tab {
         self.browse(&p)
     }
 
+    /// Ends a terminal's shell. `ensure` starts another one, with what this
+    /// one showed.
+    pub fn park(&self) {
+        if let Kind::Terminal(l) = &self.kind
+            && let Some(t) = l.get()
+        {
+            t.keep();
+            *l.start.borrow_mut() = t.spec_now();
+            self.destroy();
+        }
+    }
+    /// The tab is closed for good: what its terminal kept goes too.
+    pub fn forget_kept(&self) {
+        if let Kind::Terminal(l) = &self.kind {
+            let id = l.get().map_or_else(|| l.start.borrow().keep.clone(), |t| t.spec_now().keep);
+            if let Some(id) = id {
+                crate::term::keep::forget(&id);
+            }
+        }
+    }
+
     /// Drops the browser; `ensure` builds a new one at the same place.
     pub fn destroy(&self) {
         match &self.kind {
             Kind::Doc(d) => return d.destroy(),
             Kind::Terminal(l) => {
-                if let Some(t) = l.open.borrow_mut().take() {
+                let gone = l.open.borrow_mut().take();
+                if let Some(t) = gone {
                     t.destroy();
                 }
                 return;
             }
             Kind::Settings(l) => {
-                if let Some(p) = l.open.borrow_mut().take() {
+                let gone = l.open.borrow_mut().take();
+                if let Some(p) = gone {
                     p.destroy();
                 }
                 return;
             }
             Kind::TaskMan(l) => {
-                if let Some(p) = l.open.borrow_mut().take() {
+                let gone = l.open.borrow_mut().take();
+                if let Some(p) = gone {
+                    p.destroy();
+                }
+                return;
+            }
+            Kind::Update(l) => {
+                let gone = l.open.borrow_mut().take();
+                if let Some(p) = gone {
                     p.destroy();
                 }
                 return;
@@ -294,7 +340,7 @@ impl Tab {
     pub fn set_rect(&self, rc: RECT) {
         match &self.kind {
             Kind::Doc(d) => return d.set_rect(rc),
-            Kind::Terminal(_) | Kind::Settings(_) | Kind::TaskMan(_) => {
+            Kind::Terminal(_) | Kind::Settings(_) | Kind::TaskMan(_) | Kind::Update(_) => {
                 if let Some(h) = self.pane() {
                     unsafe {
                         let _ = MoveWindow(h, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, true);
@@ -320,7 +366,7 @@ impl Tab {
     pub fn show(&self, on: bool) {
         match &self.kind {
             Kind::Doc(d) => return d.show(on),
-            Kind::Terminal(_) | Kind::Settings(_) | Kind::TaskMan(_) | Kind::Folder => {}
+            _ => {}
         }
         if let Some(h) = self.window() {
             unsafe {
@@ -338,6 +384,12 @@ impl Tab {
     pub fn focus_view(&self) {
         match &self.kind {
             Kind::Doc(d) => return d.focus(),
+            Kind::Update(l) => {
+                if let Some(p) = l.get() {
+                    p.focus_page();
+                }
+                return;
+            }
             Kind::Terminal(_) | Kind::Settings(_) | Kind::TaskMan(_) => {
                 if let Some(h) = self.pane() {
                     unsafe {
