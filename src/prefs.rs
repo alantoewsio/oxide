@@ -814,7 +814,6 @@ fn browsing() -> Vec<Block> {
         ("Show preview handlers in preview pane", "view.previewhandlers", STORED),
         ("Show status bar", "view.statusbar", STORED),
         ("Show sync provider notifications", "view.syncnotify", STORED),
-        ("Use check boxes to select items", "view.checkboxes", applied),
         ("Use Sharing Wizard", "view.sharingwizard", STORED),
     ] {
         v.push(Block::Card(toggle(title, desc, key)));
