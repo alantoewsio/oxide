@@ -187,7 +187,7 @@ fn build_stamp() -> String {
 /// or Markdown files, offer to change that in Windows Settings.
 pub fn check_after_update(owner: HWND) {
     let stamp = build_stamp();
-    if cfg::get(cfg::CHECKED_BUILD) == stamp {
+    if crate::shell::apart() || cfg::get(cfg::CHECKED_BUILD) == stamp {
         return;
     }
     cfg::set_quietly(cfg::CHECKED_BUILD, &stamp);

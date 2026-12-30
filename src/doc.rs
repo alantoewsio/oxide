@@ -35,6 +35,7 @@ const STATUS_H: f32 = 30.0;
 const T_STATUS: usize = 1;
 const T_GHOST: usize = 2;
 const T_STYLE: usize = 3;
+const WM_OUTSIDE: u32 = WM_APP + 1;
 const EDIT_ID: usize = 10;
 const FIND_ID: usize = 11;
 const REPLACE_ID: usize = 12;
@@ -124,6 +125,10 @@ pub struct Doc {
     pub formatted: Cell<bool>,
     pub ghost: RefCell<String>,
     dirty: Cell<bool>,
+    /// The file as it was when read or saved: when changed, and its size.
+    disk: Cell<Option<(u64, u64)>>,
+    /// The file changed while its unsaved work was waiting; said once.
+    outside: Cell<bool>,
     /// Closed for good, or handed to another window: nothing more is saved.
     gone: Cell<bool>,
     busy: Cell<bool>,
@@ -180,6 +185,8 @@ impl Doc {
             formatted: Cell::new(cfg::on(cfg::FORMATTING)),
             ghost: RefCell::new(spec.ghost.clone().unwrap_or_else(new_ghost_id)),
             dirty: Cell::new(false),
+            disk: Cell::new(None),
+            outside: Cell::new(false),
             gone: Cell::new(false),
             busy: Cell::new(false),
             bar: Cell::new(Bar::None),
@@ -196,6 +203,7 @@ impl Doc {
         if let Some(g) = &spec.ghost {
             d.load_ghost(g)?;
         } else if let Some(p) = &spec.path {
+            d.disk.set(stamp(p));
             let bytes = std::fs::read(p).map_err(|e| format!("Oxide couldn't open {}.\n\n{e}", p.display()))?;
             let (s, enc) = text::decode(&bytes);
             d.enc.set(enc);
@@ -299,6 +307,11 @@ impl Doc {
         }
         self.apply_settings();
         self.layout();
+        if self.outside.get() {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd()), WM_OUTSIDE, WPARAM(0), LPARAM(0));
+            }
+        }
         Ok(())
     }
     pub fn destroy(&self) {
@@ -708,26 +721,14 @@ impl Doc {
         true
     }
     fn write_to(&self, p: &Path, enc: Encoding) -> bool {
-        let s = text::from_editor(&self.text(), self.eol.get());
-        if text::loses_characters(&s, enc) {
-            let m = HSTRING::from("This file contains characters that ANSI can't hold. They will be lost. Save anyway?");
-            if unsafe { MessageBoxW(Some(self.app.hwnd()), &m, w!("Oxide"), MB_YESNO | MB_ICONWARNING) } != IDYES {
-                return false;
-            }
+        let own = self.path.borrow().as_ref().is_some_and(|q| q == p);
+        if own && changed_since(p, self.disk.get()) && !ask_overwrite(self.app.hwnd(), p) {
+            return false;
         }
-        let tmp = p.with_extension(format!("{}.oxide-tmp", ext_of(p)));
-        let r = std::fs::write(&tmp, text::encode(&s, enc)).and_then(|_| std::fs::rename(&tmp, p));
-        if let Err(e) = r {
-            let _ = std::fs::remove_file(&tmp);
-            // A file that can't be replaced (in use, or a link) is written in place.
-            if let Err(e2) = std::fs::write(p, text::encode(&s, enc)) {
-                let m = HSTRING::from(format!("Oxide couldn't save {}.\n\n{e2}\n({e})", p.display()));
-                unsafe {
-                    MessageBoxW(Some(self.app.hwnd()), &m, w!("Oxide"), MB_OK | MB_ICONERROR);
-                }
-                return false;
-            }
+        if !write_file(self.app.hwnd(), p, &self.text(), enc, self.eol.get()) {
+            return false;
         }
+        self.disk.set(stamp(p));
         self.enc.set(enc);
         self.dirty.set(false);
         self.save_ghost();
@@ -736,41 +737,8 @@ impl Doc {
         true
     }
     fn ask_save_path(&self) -> Option<(PathBuf, Encoding)> {
-        unsafe {
-            let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            let md = self.markdown.get();
-            let types = [
-                COMDLG_FILTERSPEC { pszName: w!("Text documents (*.txt)"), pszSpec: w!("*.txt") },
-                COMDLG_FILTERSPEC { pszName: w!("Markdown (*.md)"), pszSpec: w!("*.md;*.markdown") },
-                COMDLG_FILTERSPEC { pszName: w!("All files (*.*)"), pszSpec: w!("*.*") },
-            ];
-            let _ = d.SetFileTypes(&types);
-            let _ = d.SetFileTypeIndex(if md { 2 } else { 1 });
-            let _ = d.SetDefaultExtension(if md { w!("md") } else { w!("txt") });
-            let name = HSTRING::from(self.title());
-            let _ = d.SetFileName(&name);
-            if let Some(dir) = self.path.borrow().as_ref().and_then(|p| p.parent())
-                && let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(dir.as_os_str()), None)
-            {
-                let _ = d.SetFolder(&item);
-            }
-            let c: Option<IFileDialogCustomize> = d.cast().ok();
-            if let Some(c) = &c {
-                let _ = c.StartVisualGroup(1, w!("Encoding:"));
-                let _ = c.AddComboBox(2);
-                for (i, e) in text::ENCODINGS.iter().enumerate() {
-                    let _ = c.AddControlItem(2, 10 + i as u32, &HSTRING::from(e.name()));
-                }
-                let cur = text::ENCODINGS.iter().position(|e| *e == self.enc.get()).unwrap_or(0);
-                let _ = c.SetSelectedControlItem(2, 10 + cur as u32);
-                let _ = c.EndVisualGroup();
-            }
-            d.Show(Some(self.app.hwnd())).ok()?;
-            let item = d.GetResult().ok()?;
-            let p = take(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?);
-            let enc = c.and_then(|c| c.GetSelectedControlItem(2).ok()).and_then(|i| text::ENCODINGS.get(i.wrapping_sub(10) as usize).copied()).unwrap_or(self.enc.get());
-            Some((PathBuf::from(p), enc))
-        }
+        let dir = self.path.borrow().as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
+        ask_path(self.app.hwnd(), self.markdown.get(), &self.title(), dir.as_deref(), self.enc.get())
     }
 
     /// Asks about unsaved changes. False means the user cancelled.
@@ -788,21 +756,25 @@ impl Doc {
 
     // ----- unsaved work -----
 
-    pub fn save_ghost(&self) {
+    /// Writes the document beside the settings, so that no close, crash or
+    /// restart loses it. False if that failed.
+    pub fn save_ghost(&self) -> bool {
         if self.gone.get() {
-            return;
+            return true;
         }
         // An empty, untitled, untouched tab is not worth bringing back.
-        if self.path.borrow().is_none() && !self.dirty.get() && self.text().is_empty() {
-            return self.drop_ghost();
+        if !self.kept() {
+            self.drop_ghost();
+            return true;
         }
         let g = self.ghost.borrow().clone();
         let dir = ghost_dir();
         let path = self.path.borrow().as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let (a, b) = if self.edit.get().is_invalid() { self.caret.get() } else { self.selection() };
+        let disk = self.disk.get().map(|d| format!("{},{}", d.0, d.1)).unwrap_or_default();
         let meta = format!(
-            "pid={}\npath={path}\nenc={}\neol={}\nmd={}\nformatted={}\ndirty={}\ncaret={a},{b}\n",
-            std::process::id(),
+            "owner={}\npath={path}\nenc={}\neol={}\nmd={}\nformatted={}\ndirty={}\ncaret={a},{b}\ndisk={disk}\n",
+            session::owner(),
             self.enc.get().key(),
             self.eol.get().key(),
             self.markdown.get() as u8,
@@ -810,12 +782,29 @@ impl Doc {
             self.dirty.get() as u8,
         );
         let keep_text = self.dirty.get() || self.path.borrow().is_none();
+        let text = dir.join(format!("{g}.txt"));
+        let mut ok = true;
         if keep_text {
-            let _ = std::fs::write(dir.join(format!("{g}.txt")), self.text());
+            ok = session::write_aside(&text, self.text());
         } else {
-            let _ = std::fs::remove_file(dir.join(format!("{g}.txt")));
+            let _ = std::fs::remove_file(text);
         }
-        let _ = std::fs::write(dir.join(format!("{g}.meta")), meta);
+        ok & session::write_aside(&dir.join(format!("{g}.meta")), meta)
+    }
+    /// Whether there is anything in the tab to bring back.
+    pub fn kept(&self) -> bool {
+        !self.gone.get() && (self.path.borrow().is_some() || !self.text().is_empty())
+    }
+    /// The close dialog saved the document as it was when `mark` was taken.
+    /// What was typed since stays unsaved.
+    pub fn saved_as(&self, p: &Path, enc: Encoding, mark: u64) {
+        *self.path.borrow_mut() = Some(p.to_path_buf());
+        self.enc.set(enc);
+        self.disk.set(stamp(p));
+        self.dirty.set(mark_of(&self.text()) != mark);
+        remember_recent(p);
+        self.save_ghost();
+        self.app.doc_changed(self.tab);
     }
     /// The tab is closed for good: its saved unsaved work goes too.
     pub fn discard(&self) {
@@ -835,6 +824,10 @@ impl Doc {
     }
     fn load_ghost(&self, g: &str) -> std::result::Result<(), String> {
         let dir = ghost_dir();
+        // The name may come from the command line.
+        if !g.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            return Err(format!("no such document: {g}"));
+        }
         let meta = std::fs::read_to_string(dir.join(format!("{g}.meta"))).map_err(|e| e.to_string())?;
         let get = |k: &str| meta.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).unwrap_or("").to_string();
         let path = Some(get("path")).filter(|p| !p.is_empty()).map(PathBuf::from);
@@ -859,6 +852,12 @@ impl Doc {
             (None, None) => String::new(),
         };
         self.dirty.set(dirty || (path.is_none() && !text.is_empty()));
+        if let Some(p) = &path {
+            let was = get("disk").split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+            self.outside.set(dirty && changed_since(p, was));
+            // Until it is saved, the file as it was then is what counts.
+            self.disk.set(if dirty { was } else { stamp(p) });
+        }
         *self.pending.borrow_mut() = Some(text);
         Ok(())
     }
@@ -1752,63 +1751,166 @@ pub fn ask_open(owner: HWND) -> Vec<PathBuf> {
     }
 }
 
-/// Unsaved work left by windows that are gone. With "Continue previous
-/// session" it comes back in tabs; otherwise it is discarded, as the setting says.
-pub fn orphans() -> Vec<String> {
-    let dir = ghost_dir();
-    let Ok(rd) = std::fs::read_dir(&dir) else { return vec![] };
-    let mut found = vec![];
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.extension().is_none_or(|x| x != "meta") {
-            continue;
-        }
-        let Some(g) = p.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
-        let meta = std::fs::read_to_string(&p).unwrap_or_default();
-        let pid: u32 = meta.lines().find_map(|l| l.strip_prefix("pid=")).and_then(|v| v.parse().ok()).unwrap_or(0);
-        if pid == std::process::id() || alive(pid) {
-            continue;
-        }
-        // Claimed by whichever starting window gets here first.
-        let lock = dir.join(format!("{g}.lock"));
-        let stale = std::fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 60);
-        if stale {
-            let _ = std::fs::remove_file(&lock);
-        }
-        if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_err() {
-            continue;
-        }
-        if cfg::is(cfg::STARTUP, "continue") {
-            // Mark it ours before the lock goes.
-            let mine = meta.lines().map(|l| if l.starts_with("pid=") { format!("pid={}", std::process::id()) } else { l.to_string() }).collect::<Vec<_>>().join("\n");
-            let _ = std::fs::write(&p, mine + "\n");
-            found.push(g);
-        } else {
-            let _ = std::fs::remove_file(dir.join(format!("{g}.txt")));
-            let _ = std::fs::remove_file(&p);
-        }
-        let _ = std::fs::remove_file(&lock);
+/// A document as its files in the data folder have it, whichever window
+/// it is in.
+#[derive(Clone, Debug)]
+pub struct Kept {
+    pub ghost: String,
+    pub owner: String,
+    pub path: Option<PathBuf>,
+    pub enc: Encoding,
+    pub eol: Eol,
+    pub markdown: bool,
+    pub dirty: bool,
+    pub text: String,
+    /// The file is no longer as it was when read.
+    pub changed: bool,
+}
+impl Kept {
+    fn read(g: &str) -> Option<Kept> {
+        let dir = ghost_dir();
+        let meta = std::fs::read_to_string(dir.join(format!("{g}.meta"))).ok()?;
+        let get = |k: &str| meta.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).unwrap_or("");
+        let path = Some(get("path")).filter(|p| !p.is_empty()).map(PathBuf::from);
+        let was = get("disk").split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+        // Version 0.1.0 wrote only the number of the process.
+        let owner = Some(get("owner")).filter(|o| !o.is_empty()).unwrap_or(get("pid")).to_string();
+        let text = std::fs::read_to_string(dir.join(format!("{g}.txt"))).unwrap_or_default();
+        Some(Kept {
+            ghost: g.to_string(),
+            owner,
+            enc: Encoding::from_key(get("enc")),
+            eol: Eol::from_key(get("eol")),
+            markdown: get("md") == "1",
+            dirty: if path.is_some() { get("dirty") == "1" } else { !text.is_empty() },
+            changed: path.as_deref().is_some_and(|p| changed_since(p, was)),
+            path,
+            text,
+        })
     }
-    found.sort();
+    pub fn all() -> Vec<Kept> {
+        let mut v: Vec<Kept> = std::fs::read_dir(ghost_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "meta"))
+            .filter_map(|e| Kept::read(&e.path().file_stem()?.to_string_lossy()))
+            .collect();
+        v.sort_by(|a, b| a.ghost.cmp(&b.ghost));
+        v
+    }
+    pub fn delete(&self) {
+        for x in ["txt", "meta"] {
+            let _ = std::fs::remove_file(ghost_dir().join(format!("{}.{x}", self.ghost)));
+        }
+    }
+}
+/// Tells one text from another, to see whether it was edited meanwhile.
+pub fn mark_of(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+}
+
+/// Documents of windows that are gone and that no window brings back: unsaved
+/// work "for later" from windows closed for good. Called once per session, by
+/// the process that claimed it; files without unsaved work are cleared away.
+pub fn leftovers(listed: &[String]) -> Vec<String> {
+    let mut found = vec![];
+    for k in Kept::all() {
+        if listed.contains(&k.ghost) || session::alive(&k.owner) {
+            continue;
+        }
+        if k.dirty {
+            found.push(k.ghost);
+        } else {
+            k.delete();
+        }
+    }
     found
 }
-fn alive(pid: u32) -> bool {
-    use windows::Win32::System::Threading::*;
-    if pid == 0 {
-        return false;
+/// Of these documents, the ones with unsaved work.
+pub fn unsaved(ghosts: Vec<String>) -> Vec<String> {
+    let (keep, drop): (Vec<Kept>, Vec<Kept>) = ghosts.iter().filter_map(|g| Kept::read(g)).partition(|k| k.dirty);
+    drop.iter().for_each(Kept::delete);
+    keep.into_iter().map(|k| k.ghost).collect()
+}
+
+/// When a file was last changed, and its size.
+fn stamp(p: &Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(p).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((t.as_nanos() as u64, m.len()))
+}
+/// Whether a file is no longer as it was when read. One that is gone can be
+/// written again without asking.
+fn changed_since(p: &Path, was: Option<(u64, u64)>) -> bool {
+    was.is_some() && stamp(p).is_some_and(|now| Some(now) != was)
+}
+pub fn ask_overwrite(owner: HWND, p: &Path) -> bool {
+    let m = HSTRING::from(format!("{} was changed by another program since Oxide read it.\n\nSave your version over it?", p.display()));
+    unsafe { MessageBoxW(Some(owner), &m, w!("Oxide"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES }
+}
+/// Writes the editor's text to a file, asking or telling about what is in the way.
+pub fn write_file(owner: HWND, p: &Path, text: &str, enc: Encoding, eol: Eol) -> bool {
+    let s = text::from_editor(text, eol);
+    if text::loses_characters(&s, enc) {
+        let m = HSTRING::from("This file contains characters that ANSI can't hold. They will be lost. Save anyway?");
+        if unsafe { MessageBoxW(Some(owner), &m, w!("Oxide"), MB_YESNO | MB_ICONWARNING) } != IDYES {
+            return false;
+        }
     }
+    let tmp = p.with_extension(format!("{}.oxide-tmp", ext_of(p)));
+    let r = std::fs::write(&tmp, text::encode(&s, enc)).and_then(|_| std::fs::rename(&tmp, p));
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&tmp);
+        // A file that can't be replaced (in use, or a link) is written in place.
+        if let Err(e2) = std::fs::write(p, text::encode(&s, enc)) {
+            let m = HSTRING::from(format!("Oxide couldn't save {}.\n\n{e2}\n({e})", p.display()));
+            unsafe {
+                MessageBoxW(Some(owner), &m, w!("Oxide"), MB_OK | MB_ICONERROR);
+            }
+            return false;
+        }
+    }
+    true
+}
+/// The Save As dialog, with the encodings.
+pub fn ask_path(owner: HWND, md: bool, name: &str, dir: Option<&Path>, now: Encoding) -> Option<(PathBuf, Encoding)> {
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
-        let mut code = 0u32;
-        let running = GetExitCodeProcess(h, &mut code).is_ok() && code == 259;
-        let mut name = [0u16; 520];
-        let mut n = name.len() as u32;
-        let is_oxide = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut n).is_ok()
-            && String::from_utf16_lossy(&name[..n as usize]).to_ascii_lowercase().contains("oxide");
-        let _ = CloseHandle(h);
-        running && is_oxide
+        let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let types = [
+            COMDLG_FILTERSPEC { pszName: w!("Text documents (*.txt)"), pszSpec: w!("*.txt") },
+            COMDLG_FILTERSPEC { pszName: w!("Markdown (*.md)"), pszSpec: w!("*.md;*.markdown") },
+            COMDLG_FILTERSPEC { pszName: w!("All files (*.*)"), pszSpec: w!("*.*") },
+        ];
+        let _ = d.SetFileTypes(&types);
+        let _ = d.SetFileTypeIndex(if md { 2 } else { 1 });
+        let _ = d.SetDefaultExtension(if md { w!("md") } else { w!("txt") });
+        let name = HSTRING::from(name);
+        let _ = d.SetFileName(&name);
+        if let Some(dir) = dir
+            && let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(dir.as_os_str()), None)
+        {
+            let _ = d.SetFolder(&item);
+        }
+        let c: Option<IFileDialogCustomize> = d.cast().ok();
+        if let Some(c) = &c {
+            let _ = c.StartVisualGroup(1, w!("Encoding:"));
+            let _ = c.AddComboBox(2);
+            for (i, e) in text::ENCODINGS.iter().enumerate() {
+                let _ = c.AddControlItem(2, 10 + i as u32, &HSTRING::from(e.name()));
+            }
+            let cur = text::ENCODINGS.iter().position(|e| *e == now).unwrap_or(0);
+            let _ = c.SetSelectedControlItem(2, 10 + cur as u32);
+            let _ = c.EndVisualGroup();
+        }
+        d.Show(Some(owner)).ok()?;
+        let item = d.GetResult().ok()?;
+        let p = take(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?);
+        let enc = c.and_then(|c| c.GetSelectedControlItem(2).ok()).and_then(|i| text::ENCODINGS.get(i.wrapping_sub(10) as usize).copied()).unwrap_or(now);
+        Some((PathBuf::from(p), enc))
     }
 }
+
 fn recent_items(a: &'static App) -> Vec<Item> {
     let mut v: Vec<Item> = recent()
         .into_iter()
@@ -1976,6 +2078,12 @@ unsafe extern "system" fn doc_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             WM_ERASEBKGND => return LRESULT(1),
             WM_SIZE => d.layout(),
+            WM_OUTSIDE => {
+                if d.outside.replace(false) {
+                    let m = HSTRING::from(format!("{} changed on disk while your unsaved changes were waiting.\n\nThis tab has your version. Oxide asks before it saves over the file.", d.title()));
+                    MessageBoxW(Some(d.app.hwnd()), &m, w!("Oxide"), MB_OK | MB_ICONINFORMATION);
+                }
+            }
             WM_MOUSEMOVE => {
                 let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut tme);
@@ -2027,7 +2135,9 @@ unsafe extern "system" fn doc_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                         let r = R::new(0.0, ht - STATUS_H, wd, STATUS_H).px(s);
                         let _ = InvalidateRect(Some(h), Some(&r), false);
                     }
-                    T_GHOST => d.save_ghost(),
+                    T_GHOST => {
+                        d.save_ghost();
+                    }
                     T_STYLE => d.restyle(true),
                     _ => {}
                 }

@@ -177,13 +177,12 @@ impl Tab {
             _ => None,
         }
     }
-    /// How the tab is saved with the session: None for documents, which are
-    /// kept apart, and for a terminal that isn't kept, such as one running
-    /// an installer.
+    /// How the tab is saved with the session: None for a terminal that isn't
+    /// kept, such as one running an installer, and for an empty document.
     pub fn session(&self) -> Option<String> {
         match &self.kind {
             Kind::Folder => Some(self.search.borrow().as_ref().map_or_else(|| self.place.borrow().parsing(), |s| s.0.parsing())),
-            Kind::Doc(_) => None,
+            Kind::Doc(d) => d.kept().then(|| format!("{}{}", crate::session::DOC, d.ghost.borrow())),
             Kind::Terminal(l) => l.start.session(),
             Kind::Settings(l) => Some(l.get().map_or_else(|| Page::session_of(&l.start), |p| p.session())),
             Kind::TaskMan(l) => Some(l.get().map_or_else(|| taskman::Page::session_of(l.start), |p| p.session())),

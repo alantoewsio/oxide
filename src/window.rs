@@ -8,7 +8,7 @@ use crate::tab::{Kind, Lazy, Tab, cmd};
 use crate::term::page::Pg;
 use crate::term::{self, config};
 use crate::theme::Theme;
-use crate::{assoc, context, dnd, extract, search, session, taskman, uia};
+use crate::{assoc, context, dnd, extract, leave, search, session, taskman, uia};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
@@ -45,6 +45,8 @@ const WM_CLOSE_TAB: u32 = WM_APP + 8;
 const WM_PASSWORD: u32 = WM_APP + 20;
 /// Another window asks for tab `wParam` to be shown.
 const WM_SHOW_TAB: u32 = WM_APP + 21;
+/// Another window, which is closing Oxide, has everything ready.
+const WM_LEAVE: u32 = WM_APP + 22;
 const T_STATUS: usize = 1;
 const T_SEARCH: usize = 2;
 const T_SAVE: usize = 3;
@@ -52,6 +54,10 @@ const T_TREE: usize = 4;
 const T_ASSOC: usize = 5;
 const T_EXTRACT: usize = 6;
 const T_RING: usize = 7;
+/// While Oxide waits for programs before it closes.
+const T_LEAVE: usize = 8;
+/// The window has lasted long enough to be brought back after a crash.
+const T_LASTED: usize = 9;
 const EN_CHANGE_CODE: usize = 0x300;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -108,6 +114,9 @@ impl Start {
             "oxide:home" => return session::home().ok().map(Start::Folder),
             "oxide:note" => return Some(Start::Doc(Spec::default())),
             _ => {}
+        }
+        if let Some(g) = s.strip_prefix(session::DOC) {
+            return Some(Start::Doc(Spec { ghost: Some(g.into()), ..Default::default() }));
         }
         if let Some(spec) = term::Spec::parse(s) {
             return Some(Start::Terminal(spec));
@@ -224,6 +233,8 @@ pub struct App {
     /// The navigation pane may still highlight the previous folder.
     tree_stale: Cell<bool>,
     closing: Cell<bool>,
+    /// See `session::State`.
+    tries: Cell<u32>,
     /// Files and places handed over by another Oxide process, opened after the hand-over.
     incoming: RefCell<Vec<assoc::Incoming>>,
     extracts: extract::panel::Panel,
@@ -283,25 +294,41 @@ impl App {
             bypass_menu: Cell::new(false),
             tree_stale: Cell::new(false),
             closing: Cell::new(false),
+            tries: Cell::new(state.tries),
             incoming: Default::default(),
             extracts: Default::default(),
         }));
         APP.set(Some(a));
         let mut active_id = None;
         for (i, s) in starts.into_iter().enumerate() {
+            // What is there already is shown instead of opened again.
+            let there = a.tabs.borrow().iter().find(|t| match (&s, &t.kind) {
+                (Start::Settings(_), Kind::Settings(_)) | (Start::TaskMan(_), Kind::TaskMan(_)) => true,
+                (Start::Doc(Spec { path: Some(p), ghost: None, .. }), Kind::Doc(d)) => d.path.borrow().as_ref().is_some_and(|q| same_file(p, q)),
+                _ => false,
+            }).map(|t| t.id);
+            if let Some(id) = there {
+                if i == active {
+                    active_id = Some(id);
+                }
+                continue;
+            }
             let id = a.next.replace(a.next.get() + 1);
             let tab = match s {
                 Start::Folder(p) => Some(Tab::new(id, p)),
-                Start::Doc(spec) => match Doc::new(a, id, spec) {
+                Start::Doc(spec) => match Doc::new(a, id, spec.clone()) {
                     Ok(d) => {
                         d.save_ghost();
                         Some(Tab::other(id, Kind::Doc(d), session::home()?))
                     }
                     Err(e) => {
                         session::log(&e);
-                        let m = HSTRING::from(e);
-                        unsafe {
-                            MessageBoxW(None, &m, w!("Oxide"), MB_OK | MB_ICONERROR);
+                        // A file of the last session that is gone is left out.
+                        if spec.ghost.is_none() {
+                            let m = HSTRING::from(e);
+                            unsafe {
+                                MessageBoxW(None, &m, w!("Oxide"), MB_OK | MB_ICONERROR);
+                            }
                         }
                         None
                     }
@@ -309,7 +336,7 @@ impl App {
                 Start::Terminal(spec) => Some(Tab::other(id, Kind::Terminal(Lazy::new(spec)), session::home()?)),
                 Start::Settings(pg) => Some(Tab::other(id, Kind::Settings(Lazy::new(pg)), session::home()?)),
                 // Another window may have it open already, and there is one.
-                Start::TaskMan(_) if a.tabs.borrow().iter().any(|t| matches!(t.kind, Kind::TaskMan(_))) || taskman::elsewhere(HWND::default(), taskman::ASK) => None,
+                Start::TaskMan(_) if taskman::elsewhere(HWND::default(), taskman::ASK) => None,
                 Start::TaskMan(p) => Some(Tab::other(id, Kind::TaskMan(Lazy::new(p)), session::home()?)),
             };
             if let Some(t) = tab {
@@ -344,6 +371,7 @@ impl App {
             RegisterClassExW(&wc);
             let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
             CreateWindowExW(Default::default(), w!("OxideWindow"), w!("Oxide"), style, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 760, None, None, Some(inst.into()), None)?;
+            cfg::mark_home(a.hwnd());
             a.create_controls()?;
             a.extracts.create(a.hwnd())?;
             theme.apply_window(a.hwnd());
@@ -371,7 +399,9 @@ impl App {
             // After an update: are text files still Oxide's?
             SetTimer(Some(a.hwnd()), T_ASSOC, 2500, None);
             SetTimer(Some(a.hwnd()), T_EXTRACT, 100, None);
+            SetTimer(Some(a.hwnd()), T_LASTED, 11_000, None);
         }
+        a.save();
         Ok(a)
     }
 
@@ -479,7 +509,8 @@ impl App {
         let folder = self.current().is_none_or(|t| t.is_folder());
         let top = if full { 0.0 } else if folder { TOP_H } else { TABS_H };
         let side = if self.extracts.is_open() && !full && !self.over_details() { self.extracts_width() } else { 0.0 };
-        R::new(0.0, top, w - side, (h - top).max(1.0)).px(self.scale())
+        let bar = if leave::waiting() { leave::BAR_H } else { 0.0 };
+        R::new(0.0, top, w - side, (h - top - bar).max(1.0)).px(self.scale())
     }
 
     // ----- extracting archives -----
@@ -643,10 +674,8 @@ impl App {
             d.discard();
         }
         if self.tabs.borrow().len() <= 1 {
-            unsafe {
-                let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-            return;
+            // Closed by hand, so it doesn't come back either.
+            return self.depart(false);
         }
         let Some(i) = self.tabs.borrow().iter().position(|t| t.id == id) else { return };
         if self.active.get() == id {
@@ -910,7 +939,7 @@ impl App {
             }
         }
     }
-    fn begin_edit(&self) {
+    fn begin_edit(&'static self) {
         let Some(t) = self.current() else { return };
         let p = match &*t.search.borrow() {
             Some((f, _)) => f.clone(),
@@ -1156,7 +1185,7 @@ impl App {
         v
     }
 
-    fn full_screen(&self) {
+    fn full_screen(&'static self) {
         unsafe {
             let h = self.hwnd();
             if let Some((p, style)) = self.saved_placement.take() {
@@ -1189,7 +1218,7 @@ impl App {
             let _ = InvalidateRect(Some(self.hwnd()), None, false);
         }
     }
-    fn layout(&self) {
+    fn layout(&'static self) {
         let (w, _) = self.size();
         let s = self.scale();
         let search = search_rect(w);
@@ -1210,6 +1239,8 @@ impl App {
             t.set_rect(self.body());
         }
         self.place_extracts(true);
+        let (w, h) = self.size();
+        leave::place_bar(self, R::new(0.0, h - leave::BAR_H, w, leave::BAR_H).px(s), self.saved_placement.get().is_none());
         self.repaint();
     }
 
@@ -1903,7 +1934,9 @@ impl App {
         if maximized || p.showCmd == SW_SHOWMINIMIZED.0 as u32 || self.saved_placement.get().is_some() {
             rect = self.saved_placement.get().map_or(p.rcNormalPosition, |s| s.0.rcNormalPosition);
         }
-        // Documents are kept apart (doc.rs), as files and unsaved work.
+        if session::uptime().as_secs() >= 10 {
+            self.tries.set(0);
+        }
         let kept: Vec<(u32, String)> = self.tabs.borrow().iter().filter_map(|t| Some((t.id, t.session()?))).collect();
         session::save(&session::State {
             rect: Some(rect),
@@ -1911,33 +1944,73 @@ impl App {
             panes: self.panes.get(),
             active: kept.iter().position(|t| t.0 == self.active.get()).unwrap_or(0),
             tabs: kept.into_iter().map(|t| t.1).collect(),
+            tries: self.tries.get(),
         });
     }
+    /// The window's own close button. The last window closes all of Oxide.
     fn close(&'static self) {
+        if self.closing.get() {
+            return;
+        }
+        let others = cfg::windows().iter().any(|h| *h != self.hwnd());
+        leave::begin(self, if others { leave::Why::Window } else { leave::Why::App }, None, None);
+    }
+    /// Writes everything down that comes back at the next start.
+    fn prepare(&self) -> bool {
+        let docs = self.tabs.borrow().iter().filter_map(|t| t.doc()).collect::<Vec<_>>();
+        // All of them, also after one has failed.
+        let ok = docs.iter().fold(true, |ok, d| d.save_ghost() && ok);
+        self.save();
+        ok
+    }
+    /// The window that closes Oxide asks for something (leave.rs).
+    pub fn leave_asked(&'static self, what: usize, _arg: isize) -> isize {
+        match what {
+            leave::PREPARE => return self.prepare() as isize,
+            leave::RUNNING => leave::write_running(&[]),
+            // Once the asking window has its answer.
+            leave::LEAVE => unsafe {
+                let _ = PostMessageW(Some(self.hwnd()), WM_LEAVE, WPARAM(0), LPARAM(0));
+            },
+            _ => {}
+        }
+        1
+    }
+    pub fn leave_tick_soon(&self) {
+        unsafe {
+            SetTimer(Some(self.hwnd()), T_LEAVE, 1000, None);
+        }
+    }
+    pub fn leave_bar_changed(&'static self) {
+        self.layout();
+    }
+    /// Closes the window without asking. It comes back at the next start, or
+    /// is gone for good; unsaved work that is still there is kept either way.
+    pub fn depart(&'static self, back: bool) {
         if self.closing.replace(true) {
             return;
         }
-        // Documents: kept for the next session, or asked about and dropped.
-        let docs: Vec<Rc<Doc>> = self.tabs.borrow().iter().filter_map(|t| t.doc()).collect();
-        if cfg::is(cfg::STARTUP, "continue") {
-            docs.iter().for_each(|d| d.save_ghost());
+        self.tries.set(0);
+        session::release();
+        if back {
+            self.prepare();
         } else {
-            for d in &docs {
-                if !d.confirm_close() {
-                    self.closing.set(false);
-                    return;
+            for d in self.tabs.borrow().iter().filter_map(|t| t.doc()) {
+                if d.dirty() {
+                    d.save_ghost();
+                } else {
+                    d.discard();
                 }
             }
-            for d in &docs {
-                d.discard();
-            }
+            self.save();
+            session::forget();
         }
-        self.save();
         menu::dismiss();
         for t in self.tabs.borrow().clone() {
             t.destroy();
         }
         unsafe {
+            let _ = KillTimer(Some(self.hwnd()), T_SAVE);
             let _ = windows::Win32::System::Ole::RevokeDragDrop(self.hwnd());
             let _ = DestroyWindow(self.hwnd());
         }
@@ -2004,6 +2077,7 @@ impl App {
         if front {
             self.activate(id);
         }
+        self.save_soon();
         self.repaint();
     }
     pub fn open_dialog(&'static self) {
@@ -2313,6 +2387,8 @@ impl App {
         let entry = |((title, glyph, place), icon): ((&str, char, &'static str), usize)| with_icon(Item::new(title, glyph, move || session::spawn_window(place)), icon);
         let mut items: Vec<Item> = NEW_WINDOWS.into_iter().zip(icons).map(entry).collect();
         items.insert(items.len() - 1, Item::sep());
+        items.push(Item::sep());
+        items.push(Item::new("Exit Oxide", '\u{E7E8}', move || leave::begin(self, leave::Why::App, None, None)));
         self.dropdown(Hot::AppIcon, items);
     }
 
@@ -2460,6 +2536,7 @@ thread_local! {
     static SETTINGS_MSG: u32 = cfg::changed_message();
     static TASKMAN_MSG: u32 = taskman::show_message();
     static EXTRACT_MSG: u32 = extract::message();
+    static LEAVE_MSG: u32 = leave::message();
 }
 
 fn addr_rect(w: f32) -> R {
@@ -2736,6 +2813,8 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
                     T_ASSOC => assoc::check_after_update(h),
                     T_EXTRACT => a.extracts_changed(),
                     T_RING => a.turn_ring(),
+                    T_LEAVE => leave::tick(a),
+                    T_LASTED => a.save(),
                     _ => return None,
                 }
             }
@@ -2771,6 +2850,9 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
                 if a.closing.get() {
                     return None;
                 }
+                if leave::received(l) {
+                    return Some(LRESULT(1));
+                }
                 if let Some(f) = assoc::asked_to_show(l) {
                     let id = a.folder_tab(&f)?;
                     let _ = PostMessageW(Some(h), WM_SHOW_TAB, WPARAM(id as usize), LPARAM(0));
@@ -2783,6 +2865,8 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
             }
             WM_OPEN_DOCS => a.open_incoming(),
             WM_CLOSE_TAB => a.close_tab(w.0 as u32),
+            WM_LEAVE => a.depart(true),
+            m if m == LEAVE_MSG.with(|s| *s) => return Some(LRESULT(a.leave_asked(w.0, l.0))),
             WM_PASSWORD => {
                 a.extracts.ask_password(a);
                 a.extracts_changed();
@@ -2797,10 +2881,8 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
             m if m == TASKMAN_MSG.with(|s| *s) => return Some(LRESULT(a.taskman_asked(w.0) as isize)),
             WM_CLOSE => a.close(),
             WM_ENDSESSION if w.0 != 0 => {
-                a.save();
-                for d in doc::all() {
-                    d.save_ghost();
-                }
+                a.tries.set(0);
+                a.prepare();
             }
             WM_DESTROY => {
                 cfg::unmark_active(h);

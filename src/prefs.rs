@@ -303,9 +303,9 @@ impl Prefs {
             Block::Card(radios(
                 '\u{E768}',
                 "When Oxide starts",
-                "Choose what to show when a new window opens",
+                "Unsaved changes always come back, whatever you choose",
                 cfg::STARTUP,
-                &[("continue", "Continue previous session"), ("new", "Start new session and discard unsaved changes")],
+                &[("continue", "Reopen everything"), ("new", "Start fresh, but still reopen unsaved changes")],
             )),
             Block::Card(card('\u{E81C}', "Recent files", "Show recently opened files in the File menu", Ctl::Toggle(cfg::RECENT))),
             Block::Card(card(

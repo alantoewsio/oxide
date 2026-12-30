@@ -208,6 +208,12 @@ pub fn background<T: Send + 'static>(hwnd: HWND, msg: u32, job: impl FnOnce() ->
     });
 }
 
+/// Oxide runs with a data folder of its own, for a test or a trial. Such a
+/// copy leaves what belongs to all of Windows alone: file types, the taskbar
+/// button's menu.
+pub fn apart() -> bool {
+    std::env::var_os("OXIDE_DATA_DIR").is_some()
+}
 pub fn data_dir() -> PathBuf {
     let d = PathBuf::from(std::env::var_os("OXIDE_DATA_DIR").unwrap_or_else(|| {
         let mut p = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());

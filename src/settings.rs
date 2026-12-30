@@ -225,6 +225,19 @@ pub fn reload() {
 pub fn changed_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("Oxide.SettingsChanged")) }
 }
+const HOME: PCWSTR = w!("Oxide.Home");
+/// Tells data folders apart (`OXIDE_DATA_DIR`): copies of Oxide that keep
+/// their things in different places leave each other's windows alone.
+pub fn home_mark() -> usize {
+    let d = data_dir().to_string_lossy().to_lowercase();
+    d.bytes().fold(0x811c9dc5usize, |h, b| (h ^ b as usize).wrapping_mul(0x01000193) & 0x7fff_ffff) | 1
+}
+/// Marks a new window as one of this data folder's.
+pub fn mark_home(h: HWND) {
+    unsafe {
+        let _ = SetPropW(h, HOME, Some(HANDLE(home_mark() as _)));
+    }
+}
 const ACTIVE: PCWSTR = w!("Oxide.LastActive");
 /// Notes on the window itself, for other processes, that it was active now.
 pub fn mark_active(h: HWND) {
@@ -235,16 +248,20 @@ pub fn mark_active(h: HWND) {
 pub fn unmark_active(h: HWND) {
     unsafe {
         let _ = RemovePropW(h, ACTIVE);
+        let _ = RemovePropW(h, HOME);
     }
 }
-/// All top-level Oxide windows, the most recently active first. The z-order
+/// All top-level Oxide windows of this data folder, the most recently active first. The z-order
 /// alone would not do: minimizing puts a window last, "always on top" first.
 pub fn windows() -> Vec<HWND> {
     let mut v = vec![];
     let mut after = None;
+    let mine = home_mark();
     unsafe {
         while let Ok(h) = FindWindowExW(None, after, w!("OxideWindow"), None) {
-            v.push(h);
+            if GetPropW(h, HOME).0 as usize == mine {
+                v.push(h);
+            }
             after = Some(h);
         }
         v.sort_by_key(|h| std::cmp::Reverse(GetPropW(*h, ACTIVE).0 as usize));
