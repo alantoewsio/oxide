@@ -109,7 +109,6 @@ pub const DEFS: &[Def] = &[
     d("view.previewhandlers", "1"),
     d("view.statusbar", "1"),
     d("view.syncnotify", "1"),
-    d("view.checkboxes", "0"),
     d("view.sharingwizard", "1"),
     d("view.typing", "select"),
     // File browsing: View, Navigation pane
@@ -327,6 +326,12 @@ mod tests {
         assert!(!m.contains_key("nonsense"));
         m.insert("editor.size".into(), "11".into()); // the default
         assert_eq!(write(&m), "editor.wrap=0\n");
+    }
+    /// The switch for Windows' own check boxes is gone.
+    #[test]
+    fn a_file_with_the_old_check_box_setting_still_loads() {
+        let m = parse("browse.click=single\nview.checkboxes=1\nview.hidden=show\n");
+        assert_eq!(write(&m), "browse.click=single\nview.hidden=show\n");
     }
     #[test]
     fn every_default_is_unique() {

@@ -186,7 +186,7 @@ oxide.exe --assoc-report     # handlers Windows lists, written to assoc-report.t
   Settings.
 - Settings live in `settings.txt` in the data folder. File browsing settings
   are Oxide's own; Explorer's settings are never read or written. Those the
-  hosted view can use (hidden and protected files, single click, check boxes,
+  hosted view can use (hidden and protected files, single click,
   full path in the title, opening folders in a new window, start folder,
   resetting folder views) take effect; the others are kept and say so.
 

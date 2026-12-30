@@ -796,6 +796,9 @@ impl App {
         };
         t.history.borrow_mut().arrive(p.clone(), |a, b| a.same(b));
         *t.place.borrow_mut() = p;
+        // Again, should the folder's saved view have come after `view_created`; before
+        // the selection, which a change of flags could disturb.
+        t.apply_flags();
         if id == self.active.get() {
             self.tree_stale.set(true);
             // A new navigation pane fills itself a little later.
