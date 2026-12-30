@@ -459,19 +459,8 @@ fn toggle_setting(a: &'static App, mask: u32) {
 }
 pub fn show_items(a: &'static App) -> Vec<Item> {
     let p = a.panes.get();
-    let flag = |f: u32| a.current().and_then(|t| t.folder_view()).is_some_and(|v| unsafe { v.GetCurrentFolderFlags().unwrap_or(0) } & f != 0);
-    let checks = FWF_AUTOCHECKSELECT.0 as u32;
-    let on = flag(checks);
     vec![
         Item::new("Navigation pane", '\u{E8A0}', move || a.set_panes(crate::window::Panes { nav: !p.nav, ..p })).tick(p.nav),
-        Item::new("Item check boxes", '\u{E73A}', move || {
-            if let Some(v) = a.current().and_then(|t| t.folder_view()) {
-                unsafe {
-                    let _ = v.SetCurrentFolderFlags(checks, if on { 0 } else { checks });
-                }
-            }
-        })
-        .tick(on),
         Item::new("File name extensions", '\u{E8A5}', move || toggle_setting(a, SSF_SHOWEXTENSIONS.0)).tick(setting(SSF_SHOWEXTENSIONS.0)),
         Item::new("Hidden items", '\u{E7B3}', move || toggle_setting(a, SSF_SHOWALLOBJECTS.0)).tick(setting(SSF_SHOWALLOBJECTS.0)),
     ]

@@ -454,17 +454,12 @@ impl Tab {
         }
     }
 
-    /// Single-click opening and check boxes, from Oxide's File browsing settings.
+    /// Single-click opening, from Oxide's File browsing settings. Windows' own
+    /// check boxes are always off, also where a folder's saved view had them on.
     pub fn apply_flags(&self) {
         if let Some(v) = self.folder_view() {
-            let mut on = 0;
-            if cfg::is("browse.click", "single") {
-                on |= FWF_SINGLECLICKACTIVATE.0;
-            }
-            if cfg::on("view.checkboxes") {
-                on |= FWF_CHECKSELECT.0;
-            }
-            let mask = (FWF_SINGLECLICKACTIVATE.0 | FWF_CHECKSELECT.0) as u32;
+            let on = if cfg::is("browse.click", "single") { FWF_SINGLECLICKACTIVATE.0 } else { 0 };
+            let mask = (FWF_SINGLECLICKACTIVATE.0 | FWF_CHECKSELECT.0 | FWF_AUTOCHECKSELECT.0) as u32;
             unsafe {
                 let _ = v.SetCurrentFolderFlags(mask, on as u32);
             }
