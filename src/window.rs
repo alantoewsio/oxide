@@ -8,7 +8,7 @@ use crate::tab::{Kind, Lazy, Tab, cmd};
 use crate::term::page::Pg;
 use crate::term::{self, config};
 use crate::theme::Theme;
-use crate::{assoc, context, dnd, extract, leave, search, session, taskman, uia};
+use crate::{assoc, context, dnd, extract, leave, search, session, taskman, uia, update};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
@@ -58,6 +58,8 @@ const T_RING: usize = 7;
 const T_LEAVE: usize = 8;
 /// The window has lasted long enough to be brought back after a crash.
 const T_LASTED: usize = 9;
+/// Is it time to look for an update?
+const T_UPDATE: usize = 10;
 const EN_CHANGE_CODE: usize = 0x300;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -211,6 +213,8 @@ pub struct App {
     pub gfx: Rc<Gfx>,
     pub theme: Cell<Theme>,
     tabs: RefCell<Vec<Rc<Tab>>>,
+    /// The "Update Available" tab, at the right edge and not one of `tabs`.
+    update: RefCell<Option<Rc<Tab>>>,
     active: Cell<u32>,
     next: Cell<u32>,
     pub panes: Cell<Panes>,
@@ -233,6 +237,9 @@ pub struct App {
     /// The navigation pane may still highlight the previous folder.
     tree_stale: Cell<bool>,
     closing: Cell<bool>,
+    /// The tab that was in front before the update tab.
+    before_update: Cell<u32>,
+    asked_once: Cell<bool>,
     /// Terminal tabs that ended while Oxide waits to close, with their places.
     parked: RefCell<Vec<(usize, Rc<Tab>)>>,
     /// See `session::State`.
@@ -275,6 +282,7 @@ impl App {
             gfx: Rc::new(Gfx::new()?),
             theme: Cell::new(theme),
             tabs: Default::default(),
+            update: Default::default(),
             active: Cell::new(0),
             next: Cell::new(1),
             panes: Cell::new(state.panes),
@@ -296,6 +304,8 @@ impl App {
             bypass_menu: Cell::new(false),
             tree_stale: Cell::new(false),
             closing: Cell::new(false),
+            before_update: Cell::new(0),
+            asked_once: Cell::new(false),
             parked: Default::default(),
             tries: Cell::new(state.tries),
             incoming: Default::default(),
@@ -403,7 +413,9 @@ impl App {
             SetTimer(Some(a.hwnd()), T_ASSOC, 2500, None);
             SetTimer(Some(a.hwnd()), T_EXTRACT, 100, None);
             SetTimer(Some(a.hwnd()), T_LASTED, 11_000, None);
+            SetTimer(Some(a.hwnd()), T_UPDATE, 2000, None);
         }
+        a.update_changed();
         a.save();
         Ok(a)
     }
@@ -501,7 +513,14 @@ impl App {
     // ----- tabs -----
 
     pub fn tab(&self, id: u32) -> Option<Rc<Tab>> {
-        self.tabs.borrow().iter().find(|t| t.id == id).cloned()
+        let t = self.tabs.borrow().iter().find(|t| t.id == id).cloned();
+        t.or_else(|| self.update.borrow().clone().filter(|t| t.id == id))
+    }
+    /// Where a new tab goes: beside the one in front. Beside the update tab
+    /// means at the end.
+    fn new_place(&self) -> usize {
+        let t = self.tabs.borrow();
+        t.iter().position(|t| t.id == self.active.get()).map_or(t.len(), |i| i + 1)
     }
     pub fn current(&self) -> Option<Rc<Tab>> {
         self.tab(self.active.get())
@@ -643,6 +662,9 @@ impl App {
         let Some(t) = self.tab(id) else { return };
         let old = self.current();
         self.end_edit();
+        if self.update.borrow().as_ref().is_some_and(|u| u.id == id) && self.active.get() != id {
+            self.before_update.set(self.active.get());
+        }
         self.active.set(id);
         t.set_rect(self.body());
         if let Err(e) = t.ensure(self, self.body()) {
@@ -661,7 +683,7 @@ impl App {
     }
     pub fn open_tab(&'static self, p: Pidl, front: bool) {
         let id = self.next.replace(self.next.get() + 1);
-        let at = self.tabs.borrow().iter().position(|t| t.id == self.active.get()).map_or(0, |i| i + 1);
+        let at = self.new_place();
         self.tabs.borrow_mut().insert(at, Rc::new(Tab::new(id, p)));
         if front {
             self.activate(id);
@@ -670,6 +692,9 @@ impl App {
         self.repaint();
     }
     pub fn close_tab(&'static self, id: u32) {
+        if self.update.borrow().as_ref().is_some_and(|t| t.id == id) {
+            return update::close();
+        }
         if let Some(d) = self.tab(id).and_then(|t| t.doc()) {
             if !d.confirm_close() {
                 return;
@@ -709,6 +734,7 @@ impl App {
                 }
                 t.forget_kept();
             }
+            Kind::Update(_) => {}
             Kind::Settings(_) | Kind::TaskMan(_) => {
                 if let Some(s) = t.session() {
                     session::remember_closed(&s);
@@ -739,7 +765,8 @@ impl App {
     fn cycle(&'static self, d: isize) {
         let id = {
             let t = self.tabs.borrow();
-            let i = t.iter().position(|t| t.id == self.active.get()).unwrap_or(0) as isize;
+            // From the update tab: to the first or the last.
+            let i = t.iter().position(|t| t.id == self.active.get()).map_or(if d > 0 { -1 } else { 0 }, |i| i as isize);
             t[(i + d).rem_euclid(t.len() as isize) as usize].id
         };
         self.activate(id);
@@ -1290,9 +1317,20 @@ impl App {
         let ring = self.extracts.any();
         let folder = self.current().is_none_or(|t| t.is_folder());
         // Tabs without a command bar have the ring in the tab strip.
-        let kept = if ring && !folder { 40.0 } else { 0.0 };
+        let mut kept = if ring && !folder { 40.0 } else { 0.0 };
+        // The update tab stays at the right edge, whatever happens to the others.
+        let new = self.update.borrow().clone();
+        let uw = if new.is_none() { 0.0 } else if w < 640.0 { 44.0 } else { 188.0 };
         if kept > 0.0 {
-            add(R::new(w - CAPTION_W - 40.0, 2.0, 36.0, 36.0), Hot::Ring, &self.extracts.ring_name(), true);
+            add(R::new(w - CAPTION_W - uw - 40.0, 2.0, 36.0, 36.0), Hot::Ring, &self.extracts.ring_name(), true);
+        }
+        if let Some(t) = &new {
+            let x = w - CAPTION_W - uw;
+            add(R::new(x, 8.0, uw - 4.0, 32.0), Hot::Tab(t.id), &t.title.borrow(), true);
+            if uw > 100.0 {
+                add(R::new(x + uw - 40.0, 12.0, 30.0, 24.0), Hot::Close(t.id), "Close until Oxide starts again", true);
+            }
+            kept += uw + 8.0;
         }
         let tw = ((w - CAPTION_W - 84.0 - ICON_W - kept) / tabs.len().max(1) as f32).clamp(40.0, 248.0);
         let mut x = 4.0 + ICON_W;
@@ -1455,6 +1493,9 @@ impl App {
             let l = ((bg >> 16 & 255) * 299 + (bg >> 8 & 255) * 587 + (bg & 255) * 114) / 1000;
             return (C(0xff000000 | bg), if l > 140 { C(0xff1b1b1b) } else { C(0xffffffff) });
         }
+        if matches!(tab.kind, Kind::Update(_)) {
+            return (update::page::red(t, false, true), update::page::on_red(t));
+        }
         if matches!(tab.kind, Kind::Settings(_) | Kind::TaskMan(_)) {
             return (crate::term::page::background(t), t.text);
         }
@@ -1470,14 +1511,20 @@ impl App {
             match s.id {
                 Hot::Tab(id) => {
                     let on = id == self.active.get();
-                    let tab = self.tabs.borrow().iter().find(|t| t.id == id).cloned();
+                    let tab = self.tab(id);
                     let mut c = c;
-                    if on {
+                    let new = tab.as_ref().is_some_and(|t| matches!(t.kind, Kind::Update(_)));
+                    let hot = matches!(self.hot.get(), Some(Hot::Tab(i) | Hot::Close(i)) if i == id);
+                    if new {
+                        let bg = update::page::red(t, hot, on);
+                        c = update::page::on_red(t);
+                        p.round(R::new(r.x, r.y, r.w, if on { r.h + 8.0 } else { r.h - 4.0 }), if on { 8.0 } else { 6.0 }, bg);
+                    } else if on {
                         let (bg, fg) = tab.as_ref().map_or((t.nav, t.text), |x| self.tab_colors(x, t));
                         // Rounded at the top, joined to the row below.
                         p.round(R::new(r.x, r.y, r.w, r.h + 8.0), 8.0, bg);
                         c = fg;
-                    } else if matches!(self.hot.get(), Some(Hot::Tab(i) | Hot::Close(i)) if i == id) {
+                    } else if hot {
                         p.round(R::new(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 6.0), 6.0, t.hover);
                     }
                     let icon = tab.as_ref().and_then(|t| t.icon.borrow().clone());
@@ -1488,12 +1535,28 @@ impl App {
                         (None, Some(Kind::TaskMan(_))) => p.glyph('\u{E9D9}', R::new(r.x + 8.0, r.y + 4.0, 24.0, 24.0), c),
                         _ => {}
                     }
+                    if new {
+                        p.glyph('\u{E896}', R::new(r.x + 8.0, r.y + 2.0, 24.0, 24.0), c);
+                        if r.w > 100.0 {
+                            p.text(&s.name, R::new(r.x + 38.0, r.y, r.w - 38.0 - 34.0, r.h - 4.0), Font::Body, c, false);
+                        }
+                        continue;
+                    }
                     p.text(&s.name, R::new(r.x + 38.0, r.y, r.w - 38.0 - 40.0, r.h), Font::Body, c, false);
                 }
                 Hot::Close(id) => {
                     // Unsaved documents show a dot until pointed at, as editors do.
                     let dirty = self.tab(id).and_then(|t| t.doc()).is_some_and(|d| d.dirty());
                     let c = if id == self.active.get() { text_on } else { t.text };
+                    if self.update.borrow().as_ref().is_some_and(|u| u.id == id) {
+                        let r = R::new(r.x, r.y - 2.0, r.w, r.h);
+                        let c = update::page::on_red(t);
+                        if self.hot.get() == Some(s.id) {
+                            p.round(r, 4.0, c.fade(0.2));
+                        }
+                        p.glyph_small('\u{E8BB}', r, c);
+                        continue;
+                    }
                     if dirty && self.hot.get() != Some(s.id) {
                         p.glyph_small('\u{E91F}', r, c);
                     } else {
@@ -1606,7 +1669,9 @@ impl App {
             let _ = TrackMouseEvent(&mut tme);
         }
         if let Some(Hot::Tab(id)) = self.pressed.get() {
-            if (x - self.press_at.get().0).abs() > 6.0 || (y - self.press_at.get().1).abs() > 20.0 {
+            if self.update.borrow().as_ref().is_some_and(|t| t.id == id) {
+                // It stays where it is.
+            } else if (x - self.press_at.get().0).abs() > 6.0 || (y - self.press_at.get().1).abs() > 20.0 {
                 self.drag_tab.set(true);
             }
             if self.drag_tab.get() && (0.0..TABS_H).contains(&y) {
@@ -1667,6 +1732,11 @@ impl App {
         self.repaint();
     }
     fn tab_menu(&'static self, id: u32, at: POINT) {
+        if self.update.borrow().as_ref().is_some_and(|t| t.id == id) {
+            let items = vec![Item::new("Close until Oxide starts again", '\0', update::close), Item::new("Skip this version", '\0', update::skip)];
+            menu::show(&self.gfx, self.theme.get(), self.hwnd(), Menu { items, ..Default::default() }, at, false);
+            return;
+        }
         let many = self.tabs.borrow().len() > 1;
         let index = self.tabs.borrow().iter().position(|t| t.id == id).unwrap_or(0);
         let last = index + 1 == self.tabs.borrow().len();
@@ -1732,7 +1802,7 @@ impl App {
                 let spec = l.get().map_or_else(|| l.start.borrow().clone(), |x| x.spec_now());
                 self.open_terminal(term::Spec { keep: None, ..spec }, true);
             }
-            Kind::Settings(_) | Kind::TaskMan(_) => {}
+            Kind::Settings(_) | Kind::TaskMan(_) | Kind::Update(_) => {}
         }
     }
     /// The spot under a screen point: used by drag and drop.
@@ -1836,6 +1906,13 @@ impl App {
         let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
         let k = VIRTUAL_KEY(m.wParam.0 as u16);
         let ch = k.0 as u8 as char;
+        if !ctrl
+            && !alt
+            && let Some(p) = t.update()
+            && p.key(k, shift)
+        {
+            return true;
+        }
         if matches!(t.kind, Kind::Terminal(_)) && term::is_terminal(m.hwnd) {
             return self.terminal_key(k, ctrl, shift, alt);
         }
@@ -1980,7 +2057,8 @@ impl App {
             rect: Some(rect),
             maximized,
             panes: self.panes.get(),
-            active: kept.iter().position(|t| t.0 == self.active.get()).unwrap_or(0),
+            // Instead of the update tab, which isn't kept, the one before it.
+            active: [self.active.get(), self.before_update.get()].iter().find_map(|a| kept.iter().position(|t| t.0 == *a)).unwrap_or(0),
             tabs: kept.into_iter().map(|t| t.1).collect(),
             tries: self.tries.get(),
         });
@@ -2127,6 +2205,9 @@ impl App {
                     p.theme_changed();
                 }
             }
+            if let Some(p) = self.update.borrow().as_ref().and_then(|t| t.update()) {
+                p.theme_changed();
+            }
             self.repaint();
         }
     }
@@ -2159,7 +2240,7 @@ impl App {
             }
         };
         let Ok(place) = session::home() else { return };
-        let at = self.tabs.borrow().iter().position(|t| t.id == self.active.get()).map_or(0, |i| i + 1);
+        let at = self.new_place();
         self.tabs.borrow_mut().insert(at, Rc::new(Tab::other(id, Kind::Doc(d.clone()), place)));
         d.save_ghost();
         if front {
@@ -2251,7 +2332,7 @@ impl App {
         };
         let Some(folder) = p.parent() else { return };
         self.open_tab(folder, false);
-        let at = self.tabs.borrow().iter().position(|t| t.id == self.active.get()).map_or(0, |i| i + 1);
+        let at = self.new_place();
         let Some(t) = self.tabs.borrow().get(at).cloned() else { return };
         *t.select.borrow_mut() = Some(p);
         self.activate(t.id);
@@ -2263,13 +2344,58 @@ impl App {
     fn insert_tab(&'static self, kind: Kind, front: bool) {
         let Ok(place) = session::home() else { return };
         let id = self.next.replace(self.next.get() + 1);
-        let at = self.tabs.borrow().iter().position(|t| t.id == self.active.get()).map_or(0, |i| i + 1);
+        let at = self.new_place();
         self.tabs.borrow_mut().insert(at, Rc::new(Tab::other(id, kind, place)));
         if front {
             self.activate(id);
         }
         self.save_soon();
         self.repaint();
+    }
+    /// Shows the update tab, or takes it away, as `updates\\` in the data
+    /// folder says. It never comes forward by itself.
+    fn update_changed(&'static self) {
+        let there = self.update.borrow().clone();
+        match (there, update::shown()) {
+            (None, Some(_)) => {
+                let Ok(place) = session::home() else { return };
+                let id = self.next.replace(self.next.get() + 1);
+                *self.update.borrow_mut() = Some(Rc::new(Tab::other(id, Kind::Update(Lazy::new(())), place)));
+            }
+            (Some(t), None) => {
+                if self.active.get() == t.id {
+                    let n = {
+                        let tabs = self.tabs.borrow();
+                        tabs.iter().find(|x| x.id == self.before_update.get()).or(tabs.last()).map(|x| x.id)
+                    };
+                    n.into_iter().for_each(|n| self.activate(n));
+                }
+                *self.update.borrow_mut() = None;
+                t.destroy();
+            }
+            (Some(t), Some(_)) => {
+                if let Some(p) = t.update() {
+                    p.refresh();
+                }
+            }
+            (None, None) => {}
+        }
+        for p in crate::prefs::all() {
+            p.refresh();
+        }
+        self.repaint();
+    }
+    /// The Update button on the About page.
+    pub fn update_now(&'static self) {
+        if self.update.borrow().is_none() {
+            update::bring_back();
+            self.update_changed();
+        }
+        let Some(id) = self.update.borrow().as_ref().map(|t| t.id) else { return };
+        self.activate(id);
+        if let Some(p) = self.tab(id).and_then(|t| t.update()) {
+            p.start();
+        }
     }
     pub fn save_all_docs(&'static self) {
         for d in self.tabs.borrow().clone().iter().filter_map(|t| t.doc()) {
@@ -2574,6 +2700,21 @@ pub fn own_icon(id: usize) -> Option<Rc<Image>> {
         slot.clone()
     })
 }
+/// The same, in another size.
+pub fn own_icon_at(id: usize, size: i32) -> Option<Rc<Image>> {
+    thread_local! {
+        static ICONS: RefCell<Vec<(usize, i32, Rc<Image>)>> = const { RefCell::new(vec![]) };
+    }
+    ICONS.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some(i) = l.iter().find(|i| (i.0, i.1) == (id, size)) {
+            return Some(i.2.clone());
+        }
+        let i = Rc::new(Image::from_icon(load_icon(id, size))?);
+        l.push((id, size, i.clone()));
+        Some(i)
+    })
+}
 fn load_icon(id: usize, size: i32) -> HICON {
     unsafe {
         let Ok(inst) = GetModuleHandleW(None) else { return HICON::default() };
@@ -2625,6 +2766,7 @@ thread_local! {
     static TASKMAN_MSG: u32 = taskman::show_message();
     static EXTRACT_MSG: u32 = extract::message();
     static LEAVE_MSG: u32 = leave::message();
+    static UPDATE_MSG: u32 = update::message();
 }
 
 fn addr_rect(w: f32) -> R {
@@ -2903,6 +3045,11 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
                     T_RING => a.turn_ring(),
                     T_LEAVE => leave::tick(a),
                     T_LASTED => a.save(),
+                    T_UPDATE => {
+                        // The first time is the launch.
+                        update::maybe_check(!a.asked_once.replace(true));
+                        SetTimer(Some(h), T_UPDATE, update::EVERY.as_millis() as u32, None);
+                    }
                     _ => return None,
                 }
             }
@@ -2965,6 +3112,7 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
             }
             m if m == EXTRACT_MSG.with(|s| *s) => a.extracts_changed(),
             taskman::WM_TRAY => taskman::tray_event(a, l),
+            m if m == UPDATE_MSG.with(|s| *s) => a.update_changed(),
             m if m == SETTINGS_MSG.with(|s| *s) => a.settings_changed(),
             m if m == TASKMAN_MSG.with(|s| *s) => return Some(LRESULT(a.taskman_asked(w.0) as isize)),
             WM_CLOSE => a.close(),

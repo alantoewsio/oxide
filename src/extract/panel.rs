@@ -133,7 +133,7 @@ impl Panel {
     pub fn any(&self) -> bool {
         !self.jobs.borrow().is_empty()
     }
-    fn active(&self) -> usize {
+    pub fn active(&self) -> usize {
         self.jobs.borrow().iter().filter(|j| j.active()).count()
     }
     fn failed(&self) -> usize {

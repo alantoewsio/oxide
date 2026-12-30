@@ -28,6 +28,7 @@ pub enum Section {
     Editor,
     Browsing,
     TaskManager,
+    About,
 }
 
 #[derive(Clone)]
@@ -72,7 +73,11 @@ const STORED: &str = "Kept for Oxide; the hosted file view doesn't use it yet";
 enum Block {
     Head(&'static str),
     Card(Card),
+    /// Oxide's icon, name and version.
+    Banner,
 }
+
+const BANNER_H: f32 = 76.0;
 
 struct Spot {
     r: R,
@@ -247,6 +252,7 @@ impl Prefs {
             Section::Editor => self.editor(),
             Section::Browsing => browsing(),
             Section::TaskManager => task_manager(),
+            Section::About => about(),
         }
     }
     fn editor(&self) -> Vec<Block> {
@@ -333,8 +339,7 @@ impl Prefs {
             v.push(Block::Card(card('\u{E71B}', "Custom search address", "%s stands for the words searched for", Ctl::Text)));
         }
         v.extend([
-            Block::Head("About"),
-            Block::Card(card('\u{E946}', &format!("Oxide {}", env!("CARGO_PKG_VERSION")), "File explorer and text editor", Ctl::None)),
+            Block::Head("Reset"),
             Block::Card(card('\u{E777}', "Restore defaults", "Put every Editor setting back as it was", Ctl::Button("Restore", |_| cfg::restore(&["app.", "editor.", "search.mode", "search.engine", "search.custom"])))),
         ]);
         v
@@ -358,6 +363,7 @@ impl Prefs {
             Section::Editor => "Editor",
             Section::Browsing => "File browsing",
             Section::TaskManager => "Task Manager",
+            Section::About => "About",
         };
         if let Some(p) = p {
             p.text(title, R::new(x0, y, cw, 40.0), Font::Title, t.text, false);
@@ -366,6 +372,16 @@ impl Prefs {
         let open = self.open.borrow().clone();
         for b in self.blocks() {
             match b {
+                Block::Banner => {
+                    if let Some(p) = p {
+                        if let Some(i) = crate::window::own_icon_at(crate::window::ICON_OXIDE, 128) {
+                            p.image(&i, R::new(x0, y, 64.0, 64.0), 1.0);
+                        }
+                        p.text("Oxide", R::new(x0 + 84.0, y + 4.0, cw - 84.0, 32.0), Font::Subtitle, t.text, false);
+                        p.text(&format!("Version {}. File explorer, text editor and terminal for Windows 11.", crate::update::VERSION), R::new(x0 + 84.0, y + 34.0, cw - 84.0, 22.0), Font::Body, t.dim, false);
+                    }
+                    y += BANNER_H;
+                }
                 Block::Head(s) => {
                     y += 14.0;
                     if let Some(p) = p {
@@ -553,6 +569,7 @@ impl Prefs {
         for b in self.blocks() {
             match b {
                 Block::Head(_) => y += 46.0,
+                Block::Banner => y += BANNER_H,
                 Block::Card(c) => {
                     let h = if c.desc.is_empty() { 52.0 } else { 68.0 };
                     if let Ctl::Text = c.ctl {
@@ -633,6 +650,35 @@ fn theme_card() -> Block {
         &[("light", "Light"), ("dark", "Dark"), ("system", "Use system setting")],
     ))
 }
+fn about() -> Vec<Block> {
+    let (head, text) = crate::update::status();
+    let new = crate::update::available().is_some();
+    let mut v = vec![Block::Banner, Block::Head("Updates"), Block::Card(card('\u{E895}', &head, &text, Ctl::Button("Check now", |_| crate::update::check_now())))];
+    if new {
+        v.push(Block::Card(card('\u{E896}', "Install the update", "Every Oxide window closes for it, and opens again as you left it", Ctl::Button("Update", |a| a.update_now()))));
+    }
+    v.push(Block::Card(card(
+        '\u{E823}',
+        "Check for updates automatically",
+        if crate::update::installed() { "When Oxide starts, and once a day while it runs" } else { "This copy wasn't installed with the installer, so it checks only when you ask" },
+        Ctl::Toggle(cfg::UPDATE_AUTO),
+    )));
+    v.extend([
+        Block::Head("Links"),
+        Block::Card(card('\u{E774}', "Oxide on GitHub", crate::update::PROJECT, Ctl::Button("Open", |a| crate::update::page::open(a, crate::update::PROJECT)))),
+        Block::Card(card('\u{E8A5}', "Licence", "MIT licence, Copyright (c) 2026 Alan Toews", Ctl::Button("Open", |a| beside(a, "LICENSE.txt", "blob/master/LICENSE")))),
+        Block::Card(card('\u{E8A5}', "Third-party notices", "The open-source software in Oxide, with its licences", Ctl::Button("Open", |a| beside(a, "THIRD-PARTY-NOTICES.txt", "releases")))),
+    ]);
+    v
+}
+/// A file the installer puts beside the program; other copies have it on GitHub.
+fn beside(a: &'static App, name: &str, online: &str) {
+    match std::env::current_exe().map(|e| e.with_file_name(name)) {
+        Ok(p) if p.is_file() => a.open_doc(crate::doc::Spec { path: Some(p), ..Default::default() }, true),
+        _ => crate::update::page::open(a, &format!("{}/{online}", crate::update::PROJECT)),
+    }
+}
+
 
 /// Task Manager's settings page. Its theme is Oxide's own; the rest is kept
 /// under `task.`.

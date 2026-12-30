@@ -23,6 +23,7 @@ mod term;
 mod text;
 mod theme;
 mod uia;
+mod update;
 mod window;
 
 use windows::Win32::Foundation::HWND;
@@ -38,6 +39,10 @@ fn main() {
         && what == "--extract"
     {
         return extract::work(id, archive);
+    }
+    // Installing an update (update/mod.rs), as a copy of this program.
+    if a.get(1).is_some_and(|x| x == update::HELPER) {
+        return update::helper(&std::env::args().skip(2).collect::<Vec<_>>());
     }
     session::guard();
     if let Err(e) = start() {
@@ -65,6 +70,7 @@ struct Args {
     task_manager: bool,
     /// `--window <id>`: a saved window to bring back.
     window: Option<String>,
+    update_failed: Option<String>,
     register: bool,
     unregister: bool,
     report: bool,
@@ -81,6 +87,7 @@ impl Args {
                 "--settings" => o.settings = true,
                 "--taskmgr" => o.task_manager = true,
                 "--window" => o.window = it.next(),
+                update::UPDATE_FAILED => o.update_failed = it.next(),
                 // Up to 0.1.0; every start brings the session back now.
                 "--restore" => {}
                 "--register" => o.register = true,
@@ -177,6 +184,7 @@ fn start() -> Result<()> {
             let last = session::claim(separate);
             if last.first {
                 let listed: Vec<String> = last.windows.iter().flat_map(|w| &w.1.tabs).filter_map(|t| t.strip_prefix(session::DOC)).map(str::to_string).collect();
+                update::fresh_start();
                 let mut docs = doc::leftovers(&listed);
                 let fresh = !settings::is(settings::STARTUP, "continue");
                 let kept = last.windows.iter().flat_map(|w| &w.1.tabs).filter(|_| !fresh).filter_map(|t| term::Spec::parse(t)?.keep);
@@ -250,6 +258,9 @@ fn start() -> Result<()> {
         }
         let app = window::App::start(starts, active, &state)?;
         jump::refresh();
+        if let Some(code) = &a.update_failed {
+            update::report_failure(app, code);
+        }
 
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {

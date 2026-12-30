@@ -31,6 +31,7 @@ pub enum Of {
     /// The dialog before closing, and the bar while waiting.
     Leave,
     LeaveBar,
+    Update,
 }
 
 fn elements(h: HWND, of: Of) -> Vec<El> {
@@ -43,6 +44,7 @@ fn elements(h: HWND, of: Of) -> Vec<El> {
         Of::Extraction => extract::panel::elements(),
         Of::Leave => leave::elements(h, false),
         Of::LeaveBar => leave::elements(h, true),
+        Of::Update => crate::update::page::elements(),
     }
 }
 

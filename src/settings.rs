@@ -32,6 +32,10 @@ pub const OPEN: &str = "editor.open";
 pub const STARTUP: &str = "editor.startup";
 /// Terminals come back with their text and environment.
 pub const TERM_KEEP: &str = "terminal.restore";
+/// Oxide looks for updates by itself.
+pub const UPDATE_AUTO: &str = "update.auto";
+/// A version the user doesn't want.
+pub const UPDATE_SKIP: &str = "update.skip";
 pub const RECENT: &str = "editor.recent";
 pub const SPELL: &str = "editor.spell";
 pub const AUTOCORRECT: &str = "editor.autocorrect";
@@ -62,6 +66,8 @@ pub const DEFS: &[Def] = &[
     d(OPEN, "tab"),
     d(STARTUP, "continue"),
     d(TERM_KEEP, "1"),
+    d(UPDATE_AUTO, "1"),
+    d(UPDATE_SKIP, ""),
     d(RECENT, "1"),
     d(SPELL, "1"),
     d("editor.spell.txt", "1"),

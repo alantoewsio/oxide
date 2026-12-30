@@ -10,6 +10,7 @@ use windows::core::*;
 unsafe extern "system" {
     pub fn NtQuerySystemInformation(class: u32, buf: *mut c_void, len: u32, ret: *mut u32) -> i32;
     pub fn NtQuerySystemInformationEx(class: u32, input: *const c_void, input_len: u32, buf: *mut c_void, len: u32, ret: *mut u32) -> i32;
+    pub fn NtResumeProcess(h: HANDLE) -> i32;
     pub fn NtQueryInformationProcess(h: HANDLE, class: u32, buf: *mut c_void, len: u32, ret: *mut u32) -> i32;
 }
 #[link(name = "gdi32", kind = "raw-dylib")]

@@ -23,7 +23,7 @@ with a Start menu entry. The C runtime is linked in (`.cargo/config.toml`),
 so nothing else is needed but `7z.dll`, which goes beside `oxide.exe` (the
 build puts it there). `installer/notices.py` writes the licences of
 everything built into `oxide.exe` to `THIRD-PARTY-NOTICES.txt`, which is
-installed beside it. Uninstalling also removes Oxide's file type
+installed beside it with `LICENSE.txt`. Uninstalling also removes Oxide's file type
 registration.
 
 ## How it works
@@ -47,6 +47,7 @@ handling, session handling and crash recovery.
 | `leave.rs` | Closing a window or all of Oxide: the dialog and the waiting |
 | `extract/mod.rs`, `sevenzip.rs` | Extracting archives: the process that does it, its record, 7-Zip's library |
 | `extract/panel.rs` | The extraction panel and the progress ring |
+| `update/mod.rs`, `page.rs`, `notes.rs` | Looking for a new release and installing it, the "Update Available" tab, release notes from Markdown |
 | `uia.rs` | Accessibility for the parts Oxide draws |
 | `doc.rs`, `text.rs` | Editor tabs (RichEdit), encodings, line endings, Markdown styling |
 | `spell.rs` | Suggestions and autocorrect from the Windows spell checker |
@@ -118,6 +119,29 @@ window is a process with a file of its own in `open\` in the data folder.
 
 With `OXIDE_DATA_DIR` set, Oxide keeps everything in that folder and leaves
 file types and the taskbar menu alone, for tests and trials.
+
+## Updates
+
+An installed Oxide asks GitHub for the newest release when it starts (unless
+the last answer is less than an hour old) and once a day while it runs. A new
+one shows a red "Update Available" tab at the right edge in every window. It
+never comes forward by itself.
+
+- The tab shows the release's notes and the Update button, which downloads
+  the installer, checks it against the SHA-256 on GitHub and runs it. Every
+  window closes for that and opens again as it was. If the installer fails,
+  the old version comes back and says so.
+- Unsaved changes are kept without asking. If programs run in terminals, Oxide
+  asks whether to end them or wait. It waits for archives being extracted.
+- Closing the tab hides it in every window until Oxide starts again; "Skip
+  this version" hides it until there is a newer one.
+- Settings, About has the version, "Check now" and the switch for automatic
+  checks.
+
+Copies that weren't installed check only when asked to, but for
+`OXIDE_UPDATE_CHECK=1`. `OXIDE_UPDATE_URL` takes the place of GitHub's address
+for the newest release. Both are meant for testing. Why it works this way is
+in [docs/adr/0001-updates.md](docs/adr/0001-updates.md).
 
 ## Taskbar menu
 
@@ -233,3 +257,8 @@ theme; both are meant for testing.
 
 What was taken from the real Explorer, and what differs, is in
 [docs/evidence.md](docs/evidence.md).
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). What is built into Oxide keeps its own licences,
+listed in the `THIRD-PARTY-NOTICES.txt` beside an installed copy.
