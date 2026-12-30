@@ -7,6 +7,7 @@ mod dnd;
 mod doc;
 mod ext;
 mod gfx;
+mod jump;
 mod menu;
 mod prefs;
 mod search;
@@ -15,6 +16,7 @@ mod settings;
 mod shell;
 mod spell;
 mod tab;
+mod taskman;
 mod term;
 mod text;
 mod theme;
@@ -51,6 +53,7 @@ struct Args {
     new_window: bool,
     new_doc: bool,
     settings: bool,
+    task_manager: bool,
     restore: bool,
     register: bool,
     unregister: bool,
@@ -66,6 +69,7 @@ impl Args {
                 "--new-window" => o.new_window = true,
                 "--new" => o.new_doc = true,
                 "--settings" => o.settings = true,
+                "--taskmgr" => o.task_manager = true,
                 "--restore" => o.restore = true,
                 "--register" => o.register = true,
                 "--unregister" => o.unregister = true,
@@ -75,7 +79,7 @@ impl Args {
                     let dir = it.next_if(|d| !d.starts_with("--"));
                     o.terminals.push(term::Spec { dir, ..Default::default() });
                 }
-                // Saved terminal and settings tabs, handed to a new window.
+                // Tabs that are not folders: saved ones, and the jump list's.
                 _ if a.starts_with("oxide:") => o.places.push(a),
                 _ => {
                     let c = shell::clean_address(&a);
@@ -95,7 +99,7 @@ impl Args {
 fn start() -> Result<()> {
     unsafe {
         OleInitialize(None)?;
-        let _ = SetCurrentProcessExplicitAppUserModelID(w!("Oxide.FileExplorer"));
+        let _ = SetCurrentProcessExplicitAppUserModelID(jump::APP_ID);
 
         // Shell copy and move jobs run on threads of this process and hold a
         // reference while they work. The count lets the process outlive its
@@ -113,7 +117,7 @@ fn start() -> Result<()> {
         });
 
         let state = session::load();
-        let a = Args::read(std::env::args().skip(1));
+        let mut a = Args::read(std::env::args().skip(1));
         // Terminal profiles and Windows Terminal's settings are read early.
         term::config::preload();
         if a.register || a.unregister || a.report {
@@ -122,6 +126,7 @@ fn start() -> Result<()> {
             }
             if a.unregister {
                 assoc::unregister();
+                jump::remove();
             }
             if a.report {
                 let _ = std::fs::write(shell::data_dir().join("assoc-report.txt"), assoc::report());
@@ -134,6 +139,15 @@ fn start() -> Result<()> {
         if !a.files.is_empty() && to_tab && !a.new_window && a.ghosts.is_empty() && assoc::forward(&a.files) {
             OleUninitialize();
             return Ok(());
+        }
+        // `--tab` with places, as the taskbar menu has it: a tab there too.
+        if a.tab && !a.new_window && a.files.is_empty() && a.ghosts.is_empty() && !a.places.is_empty() {
+            // The one Task Manager comes forward in whichever window has it.
+            a.places.retain(|p| !p.starts_with("oxide:taskmgr") || !taskman::elsewhere(HWND::default(), taskman::page_code(taskman::Tp::parse(p.trim_start_matches("oxide:taskmgr").trim_start_matches('|')))));
+            if a.places.is_empty() || assoc::forward_places(&a.places) {
+                OleUninitialize();
+                return Ok(());
+            }
         }
         let mut starts: Vec<window::Start> = vec![];
         let restore = a.places.is_empty() && a.terminals.is_empty() && a.restore;
@@ -167,10 +181,23 @@ fn start() -> Result<()> {
             active = starts.len();
             starts.push(window::Start::Settings(term::page::Pg::Editor));
         }
+        if a.task_manager {
+            active = starts.len();
+            starts.push(window::Start::TaskMan(taskman::Tp::start()));
+        }
         if starts.is_empty() {
             starts.push(window::Start::Folder(session::home()?));
         }
+        // The Task Manager alone: a window that has it open comes forward.
+        if let [window::Start::TaskMan(p)] = starts.as_slice()
+            && !restore
+            && taskman::elsewhere(HWND::default(), taskman::page_code(Some(*p)))
+        {
+            OleUninitialize();
+            return Ok(());
+        }
         let app = window::App::start(starts, active, &state)?;
+        jump::refresh();
 
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {

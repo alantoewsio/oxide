@@ -8,7 +8,7 @@ use crate::tab::{Kind, Lazy, Tab, cmd};
 use crate::term::page::Pg;
 use crate::term::{self, config};
 use crate::theme::Theme;
-use crate::{assoc, context, dnd, search, session, uia};
+use crate::{assoc, context, dnd, search, session, taskman, uia};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
@@ -29,6 +29,8 @@ const NAV_H: f32 = 48.0;
 const CMD_Y: f32 = TABS_H + NAV_H;
 const TOP_H: f32 = 136.0;
 const CAPTION_W: f32 = 146.0;
+/// The app icon in front of the first tab.
+const ICON_W: f32 = 40.0;
 
 const WM_ADDRESS: u32 = WM_APP + 1;
 const WM_CHILDREN: u32 = WM_APP + 2;
@@ -88,16 +90,27 @@ pub enum Start {
     Doc(Spec),
     Terminal(term::Spec),
     Settings(Pg),
+    TaskMan(taskman::Tp),
 }
 impl Start {
     /// Reads a saved tab or a command-line argument: a folder,
-    /// `oxide:terminal|profile|folder` or `oxide:settings|page`.
+    /// `oxide:terminal|profile|folder`, `oxide:settings|page`,
+    /// `oxide:taskmgr|page`, `oxide:home` (where new tabs start) or
+    /// `oxide:note` (an empty document).
     pub fn parse(s: &str) -> Option<Start> {
+        match s {
+            "oxide:home" => return session::home().ok().map(Start::Folder),
+            "oxide:note" => return Some(Start::Doc(Spec::default())),
+            _ => {}
+        }
         if let Some(spec) = term::Spec::parse(s) {
             return Some(Start::Terminal(spec));
         }
         if let Some(rest) = s.strip_prefix("oxide:settings") {
             return Some(Start::Settings(Pg::parse(rest.trim_start_matches('|'))));
+        }
+        if let Some(rest) = s.strip_prefix("oxide:taskmgr") {
+            return Some(Start::TaskMan(taskman::Tp::parse(rest.trim_start_matches('|')).unwrap_or_else(taskman::Tp::start)));
         }
         Pidl::parse(&clean_address(s)).ok().map(Start::Folder)
     }
@@ -107,6 +120,8 @@ impl Start {
 pub enum Hot {
     Tab(u32),
     Close(u32),
+    /// Oxide's icon in front of the tabs: a menu of new windows.
+    AppIcon,
     NewTab,
     /// The caret beside "+": the new tab dropdown.
     NewMenu,
@@ -123,6 +138,7 @@ impl Hot {
             Hot::Overflow => 2,
             Hot::Address => 3,
             Hot::NewMenu => 4,
+            Hot::AppIcon => 5,
             Hot::Cmd(c) => 100 + c as usize,
             Hot::Crumb(i) => 1000 + i,
             Hot::Arrow(i) => 2000 + i,
@@ -136,6 +152,7 @@ impl Hot {
             2 => Hot::Overflow,
             3 => Hot::Address,
             4 => Hot::NewMenu,
+            5 => Hot::AppIcon,
             100..1000 => Hot::Cmd(*CMDS.get(k - 100)?),
             1000..2000 => Hot::Crumb(k - 1000),
             2000..3000 => Hot::Arrow(k - 2000),
@@ -197,8 +214,8 @@ pub struct App {
     /// The navigation pane may still highlight the previous folder.
     tree_stale: Cell<bool>,
     closing: Cell<bool>,
-    /// Files handed over by another Oxide process, opened after the hand-over.
-    incoming: RefCell<Vec<std::path::PathBuf>>,
+    /// Files and places handed over by another Oxide process, opened after the hand-over.
+    incoming: RefCell<Vec<assoc::Incoming>>,
 }
 
 thread_local! {
@@ -279,6 +296,9 @@ impl App {
                 },
                 Start::Terminal(spec) => Some(Tab::other(id, Kind::Terminal(Lazy::new(spec)), session::home()?)),
                 Start::Settings(pg) => Some(Tab::other(id, Kind::Settings(Lazy::new(pg)), session::home()?)),
+                // Another window may have it open already, and there is one.
+                Start::TaskMan(_) if a.tabs.borrow().iter().any(|t| matches!(t.kind, Kind::TaskMan(_))) || taskman::elsewhere(HWND::default(), taskman::ASK) => None,
+                Start::TaskMan(p) => Some(Tab::other(id, Kind::TaskMan(Lazy::new(p)), session::home()?)),
             };
             if let Some(t) = tab {
                 if i == active {
@@ -329,6 +349,8 @@ impl App {
         let target: windows::Win32::System::Ole::IDropTarget = dnd::Target::new(a).into();
         unsafe {
             let _ = windows::Win32::System::Ole::RegisterDragDrop(a.hwnd(), &target);
+            // Windows without administrator rights may ask one that has them.
+            let _ = ChangeWindowMessageFilterEx(a.hwnd(), taskman::show_message(), MSGFLT_ALLOW, None);
             // After an update: are text files still Oxide's?
             SetTimer(Some(a.hwnd()), T_ASSOC, 2500, None);
         }
@@ -456,6 +478,7 @@ impl App {
         {
             o.show(false);
         }
+        self.sync_top();
         self.focus_soon();
         self.place_changed();
     }
@@ -500,7 +523,7 @@ impl App {
                     session::remember_closed(&format!("doc:{}", p.display()));
                 }
             }
-            Kind::Terminal(_) | Kind::Settings(_) => {
+            Kind::Terminal(_) | Kind::Settings(_) | Kind::TaskMan(_) => {
                 if let Some(s) = t.session() {
                     session::remember_closed(&s);
                 }
@@ -550,6 +573,7 @@ impl App {
             unsafe {
                 SetTimer(Some(self.hwnd()), T_TREE, 700, None);
             }
+            t.select_asked();
             self.place_changed();
             if unsafe { GetFocus() } == self.hwnd() {
                 self.focus_soon();
@@ -822,6 +846,7 @@ impl App {
             Hot::Close(id) => self.close_tab(id),
             Hot::NewTab => self.new_tab(),
             Hot::NewMenu => self.new_tab_menu(),
+            Hot::AppIcon => self.new_window_menu(),
             Hot::Address => self.begin_edit(),
             Hot::Crumb(i) => {
                 let p = self.crumbs.borrow().get(i).map(|c| c.pidl.clone());
@@ -1040,8 +1065,9 @@ impl App {
         let mut v: Vec<Spot> = vec![];
         let mut add = |r: R, id: Hot, name: &str, enabled: bool| v.push(Spot { r, id, name: name.to_string(), enabled });
         let tabs = self.tabs.borrow();
-        let tw = ((w - CAPTION_W - 84.0) / tabs.len().max(1) as f32).clamp(40.0, 248.0);
-        let mut x = 4.0;
+        add(R::new(4.0, 8.0, ICON_W, 32.0), Hot::AppIcon, "Open a new window", true);
+        let tw = ((w - CAPTION_W - 84.0 - ICON_W) / tabs.len().max(1) as f32).clamp(40.0, 248.0);
+        let mut x = 4.0 + ICON_W;
         for t in tabs.iter() {
             add(R::new(x, 8.0, tw, 32.0), Hot::Tab(t.id), &t.title.borrow(), true);
             if tw >= 90.0 || t.id == self.active.get() {
@@ -1197,7 +1223,7 @@ impl App {
             let l = ((bg >> 16 & 255) * 299 + (bg >> 8 & 255) * 587 + (bg & 255) * 114) / 1000;
             return (C(0xff000000 | bg), if l > 140 { C(0xff1b1b1b) } else { C(0xffffffff) });
         }
-        if matches!(tab.kind, Kind::Settings(_)) {
+        if matches!(tab.kind, Kind::Settings(_) | Kind::TaskMan(_)) {
             return (crate::term::page::background(t), t.text);
         }
         (t.nav, t.text)
@@ -1227,6 +1253,7 @@ impl App {
                         (Some(i), _) => p.image(&i, R::new(r.x + 12.0, r.y + 8.0, 16.0, 16.0), 1.0),
                         (None, Some(Kind::Doc(_))) => p.glyph('\u{E8A5}', R::new(r.x + 8.0, r.y + 4.0, 24.0, 24.0), c),
                         (None, Some(Kind::Settings(_))) => p.glyph('\u{E713}', R::new(r.x + 8.0, r.y + 4.0, 24.0, 24.0), c),
+                        (None, Some(Kind::TaskMan(_))) => p.glyph('\u{E9D9}', R::new(r.x + 8.0, r.y + 4.0, 24.0, 24.0), c),
                         _ => {}
                     }
                     p.text(&s.name, R::new(r.x + 38.0, r.y, r.w - 38.0 - 40.0, r.h), Font::Body, c, false);
@@ -1240,6 +1267,12 @@ impl App {
                     } else {
                         self.back(p, s, t);
                         p.glyph_small('\u{E8BB}', r, c);
+                    }
+                }
+                // Placed like the icon of a tab that isn't selected; it never lights up.
+                Hot::AppIcon => {
+                    if let Some(i) = oxide_icon() {
+                        p.image(&i, R::new(r.x + 12.0, r.y + 8.0, 16.0, 16.0), 1.0);
                     }
                 }
                 Hot::NewTab => {
@@ -1317,8 +1350,8 @@ impl App {
         }
         self.hot.set(h);
         let name = h.and_then(|h| {
-            // Crumbs and tabs already show their names.
-            if matches!(h, Hot::Crumb(_) | Hot::Address) {
+            // Crumbs and tabs already show their names; the app icon stays still.
+            if matches!(h, Hot::Crumb(_) | Hot::Address | Hot::AppIcon) {
                 return None;
             }
             self.spots.borrow().iter().find(|s| s.id == h).map(|s| s.name.clone())
@@ -1443,6 +1476,7 @@ impl App {
             Some(Start::Folder(p)) => self.open_tab(p, true),
             Some(Start::Terminal(spec)) => self.open_terminal(spec, true),
             Some(Start::Settings(pg)) => self.open_settings(Some(pg)),
+            Some(Start::TaskMan(p)) => self.open_taskman(Some(p)),
             _ => {}
         }
     }
@@ -1456,7 +1490,7 @@ impl App {
             }
             // The copy of a terminal starts where the shell is now.
             Kind::Terminal(l) => self.open_terminal(l.get().map_or_else(|| l.start.clone(), |x| x.spec.clone()), true),
-            Kind::Settings(_) => {}
+            Kind::Settings(_) | Kind::TaskMan(_) => {}
         }
     }
     /// The spot under a screen point: used by drag and drop.
@@ -1750,6 +1784,9 @@ impl App {
                 if let Some(p) = tab.page() {
                     p.theme_changed();
                 }
+                if let Some(p) = tab.taskman() {
+                    p.theme_changed();
+                }
             }
             self.repaint();
         }
@@ -1810,12 +1847,74 @@ impl App {
         let pg = pg.unwrap_or_else(|| match self.current().map(|t| match t.kind {
             Kind::Doc(_) => Pg::Editor,
             Kind::Terminal(_) => Pg::Startup,
+            Kind::TaskMan(_) => Pg::TaskManager,
             _ => Pg::Browsing,
         }) {
             Some(pg) => pg,
             None => Pg::Browsing,
         });
         self.insert_tab(Kind::Settings(Lazy::new(pg)), true);
+    }
+    fn taskman_tab(&self) -> Option<Rc<Tab>> {
+        self.tabs.borrow().iter().find(|t| matches!(t.kind, Kind::TaskMan(_))).cloned()
+    }
+    /// There is one Task Manager for all windows: the tab that is open comes
+    /// forward, wherever it is. Without a page it stays on the one it shows.
+    pub fn open_taskman(&'static self, page: Option<taskman::Tp>) {
+        if self.show_taskman(page) || taskman::elsewhere(self.hwnd(), taskman::page_code(page)) {
+            return;
+        }
+        self.insert_tab(Kind::TaskMan(Lazy::new(page.unwrap_or_else(taskman::Tp::start))), true);
+    }
+    fn show_taskman(&'static self, page: Option<taskman::Tp>) -> bool {
+        let Some(t) = self.taskman_tab() else { return false };
+        self.activate(t.id);
+        if let (Some(p), Some(m)) = (page, t.taskman()) {
+            m.show_page(p);
+        }
+        true
+    }
+    /// Another window asks for the Task Manager, or only whether it is here.
+    fn taskman_asked(&'static self, what: usize) -> bool {
+        if self.taskman_tab().is_none_or(|t| t.taskman().is_some_and(|p| !p.holds())) || self.closing.get() {
+            return false;
+        }
+        if what != taskman::ASK {
+            self.come_forward();
+            self.show_taskman(taskman::page_of(what));
+        }
+        true
+    }
+    /// An elevated window has taken over.
+    pub fn close_taskman(&self) {
+        if let Some(t) = self.taskman_tab() {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE_TAB, WPARAM(t.id as usize), LPARAM(0));
+            }
+        }
+    }
+    /// Always on top holds while the Task Manager is the tab in front.
+    fn sync_top(&self) {
+        let on = cfg::on("task.ontop") && self.current().is_some_and(|t| matches!(t.kind, Kind::TaskMan(_)));
+        unsafe {
+            let is = GetWindowLongPtrW(self.hwnd(), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            if is != on {
+                let _ = SetWindowPos(self.hwnd(), Some(if on { HWND_TOPMOST } else { HWND_NOTOPMOST }), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+    /// The folder of a file in a new tab, with the file selected.
+    pub fn open_beside(&'static self, file: &str) {
+        let Ok(p) = Pidl::parse(file) else {
+            let e = Error::from(ERROR_FILE_NOT_FOUND);
+            return context::report(self, Err(e));
+        };
+        let Some(folder) = p.parent() else { return };
+        self.open_tab(folder, false);
+        let at = self.tabs.borrow().iter().position(|t| t.id == self.active.get()).map_or(0, |i| i + 1);
+        let Some(t) = self.tabs.borrow().get(at).cloned() else { return };
+        *t.select.borrow_mut() = Some(p);
+        self.activate(t.id);
     }
     pub fn open_terminal(&'static self, spec: term::Spec, front: bool) {
         self.insert_tab(Kind::Terminal(Lazy::new(spec)), front);
@@ -1902,29 +2001,55 @@ impl App {
             t.apply_flags();
             t.view_command(cmd::REFRESH);
         }
+        if let Some(p) = self.taskman_tab().and_then(|t| t.taskman()) {
+            p.settings_changed();
+        }
+        self.sync_top();
         self.place_changed();
         self.repaint();
     }
     fn open_incoming(&'static self) {
-        let paths = std::mem::take(&mut *self.incoming.borrow_mut());
-        for p in paths {
-            if p.is_dir() {
-                if let Ok(pidl) = Pidl::parse(&p.to_string_lossy()) {
-                    self.open_tab(pidl, true);
-                }
-            } else {
-                self.open_doc(Spec { path: Some(p), ..Default::default() }, true);
+        let incoming = std::mem::take(&mut *self.incoming.borrow_mut());
+        for i in incoming {
+            let start = match i {
+                assoc::Incoming::File(p) if p.is_dir() => Start::parse(&p.to_string_lossy()),
+                assoc::Incoming::File(p) => Some(Start::Doc(Spec { path: Some(p), ..Default::default() })),
+                assoc::Incoming::Place(s) => Start::parse(&s),
+            };
+            match start {
+                Some(Start::Folder(p)) => self.open_tab(p, true),
+                Some(Start::Doc(s)) => self.open_doc(s, true),
+                Some(Start::Terminal(s)) => self.open_terminal(s, true),
+                Some(Start::Settings(pg)) => self.open_settings(Some(pg)),
+                Some(Start::TaskMan(p)) => self.open_taskman(Some(p)),
+                None => {}
             }
         }
+        self.come_forward();
+    }
+    /// Shows the window in front, also when it is minimized or hidden behind
+    /// its notification icon.
+    fn come_forward(&self) {
         unsafe {
             let h = self.hwnd();
-            if IsIconic(h).as_bool() {
+            if !IsWindowVisible(h).as_bool() {
+                taskman::tray(h, false);
+            } else if IsIconic(h).as_bool() {
                 let _ = ShowWindow(h, SW_RESTORE);
             }
             let _ = SetForegroundWindow(h);
         }
     }
 }
+
+/// The app icon's menu: title, glyph and what the new window opens with.
+const NEW_WINDOWS: [(&str, char, &str); 5] = [
+    ("New File Explorer window", '\u{EC50}', "oxide:home"),
+    ("New Terminal window", '\u{E756}', "oxide:terminal"),
+    ("New Text document window", '\u{E8A5}', "oxide:note"),
+    ("New Task Manager window", '\u{E9D9}', "oxide:taskmgr"),
+    ("New Settings window", '\u{E713}', "oxide:settings"),
+];
 
 /// Shortcut text for the first nine profiles, as Windows Terminal shows it.
 const PROFILE_KEYS: [&str; 9] = ["Ctrl+Shift+1", "Ctrl+Shift+2", "Ctrl+Shift+3", "Ctrl+Shift+4", "Ctrl+Shift+5", "Ctrl+Shift+6", "Ctrl+Shift+7", "Ctrl+Shift+8", "Ctrl+Shift+9"];
@@ -1997,9 +2122,23 @@ impl App {
         }
         items.push(files);
         items.push(Item::new("Text document", '\u{E8A5}', move || self.open_doc(Spec::default(), true)));
+        items.push(Item::new("Task Manager", '\u{E9D9}', move || self.open_taskman(None)));
         items.push(Item::sep());
         items.push(Item::new("Settings", '\u{E713}', move || self.open_settings(None)).accel("Ctrl+,"));
         self.dropdown(Hot::NewMenu, items);
+    }
+    /// The app icon's menu: a new window with one tab of the chosen kind.
+    fn new_window_menu(&'static self) {
+        let entry = |(title, glyph, place): (&str, char, &'static str)| Item::new(title, glyph, move || session::spawn_window(place));
+        let mut items: Vec<Item> = NEW_WINDOWS.into_iter().map(entry).collect();
+        if let Some(img) = session::home().ok().and_then(|p| p.small_icon()) {
+            items[0].icon = menu::Icon::Image(Rc::new(img));
+        }
+        if let Some(img) = terminal_icon() {
+            items[1].icon = menu::Icon::Image(img);
+        }
+        items.insert(items.len() - 1, Item::sep());
+        self.dropdown(Hot::AppIcon, items);
     }
 
     /// Windows Terminal's key bindings, for a terminal tab. Keys it does not
@@ -2076,16 +2215,25 @@ pub fn terminal_icon() -> Option<Rc<Image>> {
     thread_local! {
         static ICON: RefCell<Option<Rc<Image>>> = const { RefCell::new(None) };
     }
-    ICON.with(|i| {
-        if i.borrow().is_none() {
-            let h = unsafe {
-                let inst = GetModuleHandleW(None).ok()?;
-                LoadImageW(Some(inst.into()), PCWSTR(2 as _), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR).ok()?
-            };
-            *i.borrow_mut() = Image::from_icon(HICON(h.0)).map(Rc::new);
-        }
-        i.borrow().clone()
-    })
+    ICON.with(|i| own_icon(i, 2))
+}
+/// Oxide's own icon.
+fn oxide_icon() -> Option<Rc<Image>> {
+    thread_local! {
+        static ICON: RefCell<Option<Rc<Image>>> = const { RefCell::new(None) };
+    }
+    ICON.with(|i| own_icon(i, 1))
+}
+/// An icon resource of this program, loaded once.
+fn own_icon(i: &RefCell<Option<Rc<Image>>>, id: usize) -> Option<Rc<Image>> {
+    if i.borrow().is_none() {
+        let h = unsafe {
+            let inst = GetModuleHandleW(None).ok()?;
+            LoadImageW(Some(inst.into()), PCWSTR(id as _), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR).ok()?
+        };
+        *i.borrow_mut() = Image::from_icon(HICON(h.0)).map(Rc::new);
+    }
+    i.borrow().clone()
 }
 
 /// Shells typed into the address bar open as terminal tabs in this folder.
@@ -2122,6 +2270,7 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 thread_local! {
     static SETTINGS_MSG: u32 = cfg::changed_message();
+    static TASKMAN_MSG: u32 = taskman::show_message();
 }
 
 fn addr_rect(w: f32) -> R {
@@ -2272,6 +2421,8 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
                 if w.0 != SIZE_MINIMIZED as usize {
                     a.layout();
                     a.save_soon();
+                } else if cfg::on("task.hide") && a.current().is_some_and(|t| matches!(t.kind, Kind::TaskMan(_))) {
+                    taskman::tray(h, true);
                 }
             }
             WM_MOVE => a.save_soon(),
@@ -2290,6 +2441,7 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
                 if w.0 & 0xffff == 0 {
                     menu::dismiss();
                 } else {
+                    cfg::mark_active(h);
                     a.status_soon();
                 }
                 a.frame();
@@ -2351,6 +2503,7 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
                 let _ = GetCursorPos(&mut p);
                 match a.hit(x, y) {
                     Some(Hot::Tab(id) | Hot::Close(id)) => a.tab_menu(id, p),
+                    Some(Hot::AppIcon) => a.new_window_menu(),
                     Some(Hot::Cmd(Cmd::Back | Cmd::Forward)) => a.history_menu(),
                     Some(c @ (Hot::Crumb(_) | Hot::Address)) => {
                         let place = a.spot_place(c).or_else(|| a.current().map(|t| t.place.borrow().clone()));
@@ -2426,7 +2579,10 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
             }
             WM_GETOBJECT => return uia::get_object(h, w, l, false),
             WM_COPYDATA => {
-                // Another Oxide process hands over files; open them after it returns.
+                // Another Oxide process hands over files or places; open them after it returns.
+                if a.closing.get() {
+                    return None;
+                }
                 let Some(paths) = assoc::received(l) else { return None };
                 a.incoming.borrow_mut().extend(paths);
                 let _ = PostMessageW(Some(h), WM_OPEN_DOCS, WPARAM(0), LPARAM(0));
@@ -2434,7 +2590,9 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
             }
             WM_OPEN_DOCS => a.open_incoming(),
             WM_CLOSE_TAB => a.close_tab(w.0 as u32),
+            taskman::WM_TRAY => taskman::tray_event(a, l),
             m if m == SETTINGS_MSG.with(|s| *s) => a.settings_changed(),
+            m if m == TASKMAN_MSG.with(|s| *s) => return Some(LRESULT(a.taskman_asked(w.0) as isize)),
             WM_CLOSE => a.close(),
             WM_ENDSESSION if w.0 != 0 => {
                 a.save();
@@ -2442,7 +2600,10 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
                     d.save_ghost();
                 }
             }
-            WM_DESTROY => PostQuitMessage(0),
+            WM_DESTROY => {
+                cfg::unmark_active(h);
+                PostQuitMessage(0);
+            }
             _ => return None,
         }
         Some(LRESULT(0))
@@ -2454,7 +2615,7 @@ mod tests {
     use super::*;
     #[test]
     fn element_keys_round_trip() {
-        let mut all = vec![Hot::NewTab, Hot::NewMenu, Hot::Overflow, Hot::Address, Hot::Crumb(3), Hot::Arrow(4), Hot::Tab(7), Hot::Close(7)];
+        let mut all = vec![Hot::AppIcon, Hot::NewTab, Hot::NewMenu, Hot::Overflow, Hot::Address, Hot::Crumb(3), Hot::Arrow(4), Hot::Tab(7), Hot::Close(7)];
         all.extend(CMDS.map(Hot::Cmd));
         for h in all {
             assert_eq!(Hot::from_key(h.key()), Some(h));
@@ -2474,7 +2635,20 @@ mod tests {
     fn saved_tabs_read_back() {
         assert!(matches!(Start::parse("oxide:settings|startup"), Some(Start::Settings(Pg::Startup))));
         assert!(matches!(Start::parse("oxide:settings|editor"), Some(Start::Settings(Pg::Editor))));
+        assert!(matches!(Start::parse("oxide:taskmgr|details"), Some(Start::TaskMan(taskman::Tp::Details))));
         assert!(matches!(Start::parse("oxide:terminal||C:\\Windows"), Some(Start::Terminal(s)) if s.dir.as_deref() == Some("C:\\Windows")));
+    }
+    #[test]
+    fn every_new_window_opens_its_kind_of_tab() {
+        let kinds = NEW_WINDOWS.map(|e| match Start::parse(e.2) {
+            Some(Start::Folder(_)) => "folder",
+            Some(Start::Terminal(_)) => "terminal",
+            Some(Start::Doc(_)) => "note",
+            Some(Start::TaskMan(_)) => "taskmgr",
+            Some(Start::Settings(_)) => "settings",
+            None => "none",
+        });
+        assert_eq!(kinds, ["folder", "terminal", "note", "taskmgr", "settings"]);
     }
     #[test]
     fn bars_never_overlap() {

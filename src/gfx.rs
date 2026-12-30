@@ -64,6 +64,8 @@ pub enum Font {
     IconSmall,
     Title,
     Subtitle,
+    /// Figures under a graph.
+    Big,
 }
 
 /// 32-bit premultiplied pixels; `id` keys the per-render-target bitmap cache.
@@ -174,6 +176,7 @@ impl Gfx {
             Font::IconSmall => (w!("Segoe Fluent Icons"), 10.0, DWRITE_FONT_WEIGHT_NORMAL),
             Font::Title => (w!("Segoe UI Variable Display"), 28.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
             Font::Subtitle => (w!("Segoe UI Variable Text"), 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            Font::Big => (w!("Segoe UI Variable Text"), 18.0, DWRITE_FONT_WEIGHT_NORMAL),
         };
         unsafe {
             let t = self.dwrite.CreateTextFormat(name, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""))?;
@@ -296,6 +299,41 @@ impl Painter<'_> {
                 self.rt.DrawText(&u, &font, &self.at(r).d2d(), &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL)
             }
         }
+    }
+    /// Text that ends at the right edge, cut off with an ellipsis if too long.
+    pub fn text_right(&self, s: &str, r: R, f: Font, c: C) {
+        let w = self.g.text_width(s, f);
+        if w >= r.w {
+            return self.text(s, r, f, c, false);
+        }
+        self.text(s, R::new(r.x + r.w - w - 1.0, r.y, w + 1.0, r.h), f, c, false)
+    }
+    /// Draws only inside `r` while `f` runs.
+    pub fn clip(&self, r: R, f: impl FnOnce()) {
+        unsafe {
+            self.rt.PushAxisAlignedClip(&self.at(r).d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+            f();
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+    /// A line through `pts`, or the filled shape they enclose.
+    pub fn path(&self, pts: &[(f32, f32)], c: C, fill: bool, width: f32) {
+        let (Some(b), true) = (self.brush(c), pts.len() > 1) else { return };
+        let v: Vec<Vector2> = pts.iter().map(|p| Vector2 { x: p.0 - self.ox, y: p.1 - self.oy }).collect();
+        let _ = (|| unsafe {
+            let g = self.g.factory.CreatePathGeometry()?;
+            let s = g.Open()?;
+            s.BeginFigure(v[0], if fill { D2D1_FIGURE_BEGIN_FILLED } else { D2D1_FIGURE_BEGIN_HOLLOW });
+            s.AddLines(&v[1..]);
+            s.EndFigure(if fill { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+            s.Close()?;
+            if fill {
+                self.rt.FillGeometry(&g, &b, None);
+            } else {
+                self.rt.DrawGeometry(&g, &b, width, None);
+            }
+            Ok::<(), Error>(())
+        })();
     }
     /// Text in any installed font, for previews of the editor's font.
     pub fn text_in(&self, s: &str, r: R, family: &str, size: f32, weight: u16, italic: bool, c: C) {

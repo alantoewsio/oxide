@@ -50,11 +50,11 @@ Source: "{#Root}\target\installer\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Fl
 
 [Icons]
 Name: "{autoprograms}\Oxide"; Filename: "{app}\oxide.exe"; AppUserModelID: "Oxide.FileExplorer"
-Name: "{autodesktop}\Oxide"; Filename: "{app}\oxide.exe"; Tasks: desktopicon
+Name: "{autodesktop}\Oxide"; Filename: "{app}\oxide.exe"; Tasks: desktopicon; AppUserModelID: "Oxide.FileExplorer"
 
 [Run]
 Filename: "{app}\oxide.exe"; Description: "{cm:LaunchProgram,Oxide}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-; Takes back the file type registration (HKCU) that Oxide made.
+; Takes back the file type registration (HKCU) and the taskbar menu that Oxide made.
 Filename: "{app}\oxide.exe"; Parameters: "--unregister"; Flags: runhidden waituntilterminated; RunOnceId: "Unregister"

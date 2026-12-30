@@ -48,10 +48,36 @@ handling, session handling and crash recovery.
 | `spell.rs` | Suggestions and autocorrect from the Windows spell checker |
 | `prefs.rs`, `settings.rs` | The Editor and File browsing pages of the Settings tab, and Oxide's own settings file |
 | `assoc.rs` | File type registration, default-app check, New Tab verb, hand-over to a running window, web search |
+| `jump.rs` | The taskbar button's right-click menu |
 | `term/` | Terminal tabs: ConPTY and VT parsing (`alacritty_terminal`), Direct2D drawing, keys |
 | `term/config.rs` | Windows Terminal's profiles, schemes and settings, with Oxide's layer on top |
 | `term/pwsh.rs` | Installed and newest PowerShell, install and update through winget |
 | `term/page.rs` | The Settings tab: its menu and the terminal pages |
+| `taskman/page.rs`, `view.rs`, `table.rs`, `perf.rs`, `dialogs.rs` | The Task Manager tab: pages, columns, menus, graphs, dialogs |
+| `taskman/proc.rs`, `hw.rs`, `lists.rs`, `nt.rs` | What it shows: processes, hardware, app history, startup apps, users, services |
+| `taskman/actions.rs`, `tray.rs`, `mod.rs` | What it does to them, its notification icon, sampling and the single instance |
+
+## App icon menu
+
+Clicking the Oxide icon in front of the first tab offers a new window of each
+kind: File Explorer, Terminal (the default profile), Text document, Task
+Manager and Settings. The window opens with that one tab. There is still only
+one Task Manager: if a window already has it, that window comes forward.
+
+## Taskbar menu
+
+Right-clicking Oxide's taskbar button offers New files, New note, New terminal
+and Task Manager. Each opens as a tab of the most recently active window, or in
+a new window if none is open. The Task Manager is the exception: if a window
+already has it, that window comes forward. Oxide writes the menu each time a
+window opens, so it appears after the first start. The entries run:
+
+```powershell
+oxide.exe --tab oxide:home       # also oxide:note, oxide:terminal, oxide:taskmgr
+oxide.exe --tab "C:\Windows"     # any folder works too
+```
+
+Windows running as administrator don't take tabs from ones that aren't.
 
 ## Editor and settings
 
@@ -111,6 +137,23 @@ terminal tab.
 colour schemes, from its `defaults.json` (MIT licence, Copyright (c) Microsoft
 Corporation). The icons are drawn by `assets/icon.py` and
 `assets/terminal_icon.py`.
+
+## Task Manager
+
+"Task Manager" in the "+" dropdown opens a copy of Windows' Task Manager as a
+tab: Processes, Performance, App history, Startup apps, Users, Details and
+Services, with their columns, groups, sort orders and right-click menus.
+There is one for all Oxide windows; opening it again brings its tab forward.
+
+```powershell
+oxide.exe --taskmgr
+oxide.exe "oxide:taskmgr|details"   # processes performance history startup users details services
+```
+
+Its settings are the Task Manager page of the Settings tab. The app theme there
+is Oxide's own; the rest is in `settings.txt` under `task.`. Without
+administrator rights some figures, and actions on other accounts' processes,
+aren't available; "Run as administrator" reopens the tab in an elevated window.
 
 ## Stability
 

@@ -27,6 +27,7 @@ const TEXT_ID: usize = 20;
 pub enum Section {
     Editor,
     Browsing,
+    TaskManager,
 }
 
 #[derive(Clone)]
@@ -245,6 +246,7 @@ impl Prefs {
         match self.section.get() {
             Section::Editor => self.editor(),
             Section::Browsing => browsing(),
+            Section::TaskManager => task_manager(),
         }
     }
     fn editor(&self) -> Vec<Block> {
@@ -284,13 +286,7 @@ impl Prefs {
         ];
         let mut v = vec![
             Block::Head("Appearance"),
-            Block::Card(radios(
-                '\u{E790}',
-                "App theme",
-                "Select which app theme to display",
-                cfg::THEME,
-                &[("light", "Light"), ("dark", "Dark"), ("system", "Use system setting")],
-            )),
+            theme_card(),
             Block::Head("Text formatting"),
             Block::Card(font),
             Block::Card(card('\u{E751}', "Word wrap", "Fit text within window by default", Ctl::Toggle(cfg::WRAP))),
@@ -361,6 +357,7 @@ impl Prefs {
         let title = match self.section.get() {
             Section::Editor => "Editor",
             Section::Browsing => "File browsing",
+            Section::TaskManager => "Task Manager",
         };
         if let Some(p) = p {
             p.text(title, R::new(x0, y, cw, 40.0), Font::Title, t.text, false);
@@ -624,6 +621,70 @@ impl Prefs {
         }
         self.refresh();
     }
+}
+
+/// The theme of all of Oxide, on each page whose original app has one.
+fn theme_card() -> Block {
+    Block::Card(radios(
+        '\u{E790}',
+        "App theme",
+        "Select which app theme to display",
+        cfg::THEME,
+        &[("light", "Light"), ("dark", "Dark"), ("system", "Use system setting")],
+    ))
+}
+
+/// Task Manager's settings page. Its theme is Oxide's own; the rest is kept
+/// under `task.`.
+fn task_manager() -> Vec<Block> {
+    let mut window = card('\u{E737}', "Window management", "Specify default Task Manager window behavior", Ctl::None);
+    window.kids = vec![
+        toggle("Always on top", "While the Task Manager tab is in front", "task.ontop"),
+        toggle("Minimize on use", "Minimize Oxide when Switch to is used", "task.minimize"),
+        toggle("Hide when minimized", "Leave only an icon in the notification area", "task.hide"),
+    ];
+    let mut other = card('\u{E712}', "Other options", "", Ctl::None);
+    other.kids = vec![
+        toggle("Show full account name", "", "task.fullname"),
+        toggle("Show history for all processes", "", "task.allhistory"),
+        toggle("Ask me before applying Efficiency mode", "", "task.askeco"),
+    ];
+    let mut dump = card('\u{E9F5}', "Live kernel memory dump options", "Specify what a live kernel memory dump file contains", Ctl::None);
+    dump.kids = vec![
+        toggle("Abort if insufficient memory", "", "task.dump.abort"),
+        toggle("Capture Hypervisor pages", "", "task.dump.hypervisor"),
+    ];
+    if cfg::on("task.dump.hypervisor") {
+        dump.kids.push(toggle("Include nonessential hypervisor pages", "", "task.dump.nonessential"));
+    }
+    dump.kids.push(toggle("Capture user pages", "", "task.dump.user"));
+    dump.kids.push(card('\0', "About live kernel memory dumps", "", Ctl::Button("Learn more", |a| {
+        crate::context::run(a.hwnd(), "https://go.microsoft.com/fwlink/?linkid=2289845", "", None);
+    })));
+    let pages = crate::taskman::PAGES.iter().map(|p| (p.1.to_string(), p.2.to_string())).collect();
+    let speeds = [("high", "High"), ("normal", "Normal"), ("low", "Low"), ("paused", "Paused")];
+    vec![
+        Block::Head("Appearance"),
+        theme_card(),
+        Block::Head("General"),
+        Block::Card(card('\u{E80F}', "Default start page", "Specify which page is visible when launching Task Manager", Ctl::Choice("task.start", pages))),
+        Block::Card(card(
+            '\u{E916}',
+            "Real time update speed",
+            "Choose how often to update the system resource usage report",
+            Ctl::Choice("task.speed", speeds.iter().map(|s| (s.0.into(), s.1.into())).collect()),
+        )),
+        Block::Card(window),
+        Block::Card(other),
+        Block::Head("Advanced options"),
+        Block::Card(dump),
+        Block::Head("Feedback"),
+        Block::Card(card('\u{ED15}', "Give feedback", "Tell Microsoft about Windows' own Task Manager", Ctl::Button("Open Feedback Hub", |a| {
+            crate::context::run(a.hwnd(), "feedback-hub:", "", None);
+        }))),
+        Block::Head("Reset"),
+        Block::Card(card('\u{E777}', "Restore defaults", "Put every Task Manager setting back as it was, with its columns and views", Ctl::Button("Restore", |_| cfg::restore(&["task."])))),
+    ]
 }
 
 fn browsing() -> Vec<Block> {
