@@ -233,6 +233,8 @@ pub struct App {
     /// The navigation pane may still highlight the previous folder.
     tree_stale: Cell<bool>,
     closing: Cell<bool>,
+    /// Terminal tabs that ended while Oxide waits to close, with their places.
+    parked: RefCell<Vec<(usize, Rc<Tab>)>>,
     /// See `session::State`.
     tries: Cell<u32>,
     /// Files and places handed over by another Oxide process, opened after the hand-over.
@@ -294,6 +296,7 @@ impl App {
             bypass_menu: Cell::new(false),
             tree_stale: Cell::new(false),
             closing: Cell::new(false),
+            parked: Default::default(),
             tries: Cell::new(state.tries),
             incoming: Default::default(),
             extracts: Default::default(),
@@ -673,6 +676,9 @@ impl App {
             }
             d.discard();
         }
+        if !self.may_end(id) {
+            return;
+        }
         if self.tabs.borrow().len() <= 1 {
             // Closed by hand, so it doesn't come back either.
             return self.depart(false);
@@ -695,7 +701,15 @@ impl App {
                     session::remember_closed(&format!("doc:{}", p.display()));
                 }
             }
-            Kind::Terminal(_) | Kind::Settings(_) | Kind::TaskMan(_) => {
+            Kind::Terminal(l) => {
+                // Opened again, it starts in the same folder, but empty.
+                let spec = l.get().map_or_else(|| l.start.borrow().clone(), |x| x.spec_now());
+                if let Some(s) = (term::Spec { keep: None, ..spec }).session() {
+                    session::remember_closed(&s);
+                }
+                t.forget_kept();
+            }
+            Kind::Settings(_) | Kind::TaskMan(_) => {
                 if let Some(s) = t.session() {
                     session::remember_closed(&s);
                 }
@@ -704,6 +718,23 @@ impl App {
         t.destroy();
         self.save_soon();
         self.repaint();
+    }
+    /// Programs still run in a terminal tab: close it all the same?
+    fn may_end(&'static self, id: u32) -> bool {
+        let Some(t) = self.tab(id) else { return true };
+        let run = t.terminal().map(|x| x.programs()).unwrap_or_default();
+        if run.is_empty() {
+            return true;
+        }
+        self.activate_tab(id);
+        let form = taskman::dialogs::Form {
+            title: "Oxide".into(),
+            head: "A program is still running".into(),
+            text: format!("Closing this tab ends {}.", run.join(", ")),
+            buttons: vec!["Close anyway".into(), "Cancel".into()],
+            ..Default::default()
+        };
+        taskman::dialogs::ask(self, form).button == Some(0)
     }
     fn cycle(&'static self, d: isize) {
         let id = {
@@ -1697,7 +1728,10 @@ impl App {
                 self.open_tab(p, true);
             }
             // The copy of a terminal starts where the shell is now.
-            Kind::Terminal(l) => self.open_terminal(l.get().map_or_else(|| l.start.clone(), |x| x.spec.clone()), true),
+            Kind::Terminal(l) => {
+                let spec = l.get().map_or_else(|| l.start.borrow().clone(), |x| x.spec_now());
+                self.open_terminal(term::Spec { keep: None, ..spec }, true);
+            }
             Kind::Settings(_) | Kind::TaskMan(_) => {}
         }
     }
@@ -1937,7 +1971,11 @@ impl App {
         if session::uptime().as_secs() >= 10 {
             self.tries.set(0);
         }
-        let kept: Vec<(u32, String)> = self.tabs.borrow().iter().filter_map(|t| Some((t.id, t.session()?))).collect();
+        let mut tabs = self.tabs.borrow().clone();
+        for (at, t) in self.parked.borrow().iter().rev() {
+            tabs.insert((*at).min(tabs.len()), t.clone());
+        }
+        let kept: Vec<(u32, String)> = tabs.iter().filter_map(|t| Some((t.id, t.session()?))).collect();
         session::save(&session::State {
             rect: Some(rect),
             maximized,
@@ -1958,16 +1996,25 @@ impl App {
     /// Writes everything down that comes back at the next start.
     fn prepare(&self) -> bool {
         let docs = self.tabs.borrow().iter().filter_map(|t| t.doc()).collect::<Vec<_>>();
+        for t in self.tabs.borrow().iter().filter_map(|t| t.terminal()) {
+            t.keep();
+        }
         // All of them, also after one has failed.
         let ok = docs.iter().fold(true, |ok, d| d.save_ghost() && ok);
         self.save();
         ok
     }
     /// The window that closes Oxide asks for something (leave.rs).
-    pub fn leave_asked(&'static self, what: usize, _arg: isize) -> isize {
+    pub fn leave_asked(&'static self, what: usize, arg: isize) -> isize {
         match what {
             leave::PREPARE => return self.prepare() as isize,
-            leave::RUNNING => leave::write_running(&[]),
+            leave::RUNNING => {
+                let tabs = self.tabs.borrow().clone();
+                let run = tabs.iter().filter_map(|t| Some((t.id, t.title.borrow().clone(), t.terminal()?.programs())));
+                leave::write_running(&run.filter(|r| !r.2.is_empty()).collect::<Vec<_>>());
+            }
+            leave::PARK => self.park(arg as u32),
+            leave::UNPARK => self.unpark(),
             // Once the asking window has its answer.
             leave::LEAVE => unsafe {
                 let _ = PostMessageW(Some(self.hwnd()), WM_LEAVE, WPARAM(0), LPARAM(0));
@@ -1975,6 +2022,45 @@ impl App {
             _ => {}
         }
         1
+    }
+    /// Ends a terminal tab that comes back with the session, or if Oxide
+    /// stays open after all. The only tab of a window stays, with a note.
+    fn park(&'static self, id: u32) {
+        let Some(i) = self.tabs.borrow().iter().position(|t| t.id == id) else { return };
+        if self.tabs.borrow().len() == 1 {
+            if let Some(x) = self.tabs.borrow()[0].terminal() {
+                x.end();
+            }
+            return;
+        }
+        if self.active.get() == id {
+            let next = {
+                let t = self.tabs.borrow();
+                t.get(i + 1).or_else(|| t.get(i.wrapping_sub(1))).map(|t| t.id)
+            };
+            next.into_iter().for_each(|n| self.activate(n));
+        }
+        let t = self.tabs.borrow_mut().remove(i);
+        t.park();
+        self.parked.borrow_mut().push((i, t));
+        self.repaint();
+    }
+    fn unpark(&'static self) {
+        while let Some((i, t)) = { self.parked.borrow_mut().pop() } {
+            let mut tabs = self.tabs.borrow_mut();
+            let i = i.min(tabs.len());
+            tabs.insert(i, t);
+        }
+        // One that ended in place starts again.
+        for t in self.tabs.borrow().clone() {
+            if t.terminal().is_some_and(|x| x.ended()) {
+                t.park();
+                if t.id == self.active.get() {
+                    self.activate(t.id);
+                }
+            }
+        }
+        self.repaint();
     }
     pub fn leave_tick_soon(&self) {
         unsafe {
@@ -2004,6 +2090,8 @@ impl App {
             }
             self.save();
             session::forget();
+            self.tabs.borrow().iter().for_each(|t| t.forget_kept());
+            self.parked.borrow().iter().for_each(|t| t.1.forget_kept());
         }
         menu::dismiss();
         for t in self.tabs.borrow().clone() {
@@ -2525,7 +2613,7 @@ fn terminal_command(text: &str, dir: Option<String>) -> Option<term::Spec> {
             return Some(term::Spec { profile: Some(p.guid.clone()), dir, ..Default::default() });
         }
     }
-    Some(term::Spec { command: Some(text.to_string()), title: Some(first.trim_matches('"').to_string()), dir, profile: None })
+    Some(term::Spec { command: Some(text.to_string()), title: Some(first.trim_matches('"').to_string()), dir, ..Default::default() })
 }
 
 fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {

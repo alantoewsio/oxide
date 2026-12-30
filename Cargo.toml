@@ -6,6 +6,7 @@ description = "A fast, stable file explorer for Windows 11, written in Rust"
 
 [dependencies]
 alacritty_terminal = "0.26"
+polling = "3"
 serde_json = "1"
 windows-core = "0.101"
 windows-numerics = "0.101"
@@ -30,6 +31,7 @@ features = [
   "Win32_NetworkManagement_WiFi",
   "Win32_Networking_WinSock",
   "Win32_Security",
+  "Win32_Security_Cryptography",
   "Win32_Storage_EnhancedStorage",
   "Win32_Storage_FileSystem",
   "Win32_Storage_Packaging_Appx",
@@ -39,6 +41,7 @@ features = [
   "Win32_System_DataExchange",
   "Win32_System_Diagnostics_Debug",
   "Win32_System_Diagnostics_Etw",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Environment",
   "Win32_System_IO",
   "Win32_System_Ioctl",

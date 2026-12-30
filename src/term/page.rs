@@ -483,6 +483,19 @@ impl Page {
         let a = self.app;
         let mut v = vec![
             self.choice(s, Scope::Global, "defaultProfile", "Default profile", &def, opts).help("The profile that opens when you open a terminal"),
+            Row::new(
+                "Restore terminal contents",
+                Kind::Toggle {
+                    on: crate::settings::on(crate::settings::TERM_KEEP),
+                    set: Rc::new(|v| {
+                        crate::settings::set_bool(crate::settings::TERM_KEEP, v);
+                        if let Some(p) = page() {
+                            p.changed();
+                        }
+                    }),
+                },
+            )
+            .help("Reopened terminals show their earlier text and get their environment back. It is kept encrypted for your account"),
             Row::new("Settings", Kind::Header),
         ];
         match &s.wt_file {
@@ -675,7 +688,7 @@ impl Page {
                     act: Rc::new(move || match pwsh::install_command(installed.is_some()) {
                         Some(cmd) => {
                             let title = if installed.is_some() { "Updating PowerShell" } else { "Installing PowerShell" };
-                            a.open_terminal(Spec { command: Some(cmd), title: Some(title.into()), dir: None, profile: None }, true);
+                            a.open_terminal(Spec { command: Some(cmd), title: Some(title.into()), ..Default::default() }, true);
                         }
                         None => {
                             crate::context::run(a.hwnd(), pwsh::DOWNLOAD_PAGE, "", None);

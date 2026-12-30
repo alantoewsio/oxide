@@ -30,6 +30,8 @@ pub const WRAP: &str = "editor.wrap";
 pub const FORMATTING: &str = "editor.formatting";
 pub const OPEN: &str = "editor.open";
 pub const STARTUP: &str = "editor.startup";
+/// Terminals come back with their text and environment.
+pub const TERM_KEEP: &str = "terminal.restore";
 pub const RECENT: &str = "editor.recent";
 pub const SPELL: &str = "editor.spell";
 pub const AUTOCORRECT: &str = "editor.autocorrect";
@@ -59,6 +61,7 @@ pub const DEFS: &[Def] = &[
     d(FORMATTING, "1"),
     d(OPEN, "tab"),
     d(STARTUP, "continue"),
+    d(TERM_KEEP, "1"),
     d(RECENT, "1"),
     d(SPELL, "1"),
     d("editor.spell.txt", "1"),

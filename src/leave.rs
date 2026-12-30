@@ -281,7 +281,17 @@ fn cancel(app: &'static App) {
 
 /// Every second while waiting: have the programs finished?
 pub fn tick(app: &'static App) {
-    let Some(wins) = PLAN.with(|p| p.borrow().as_ref().map(|p| p.windows.clone())) else { return };
+    let wins = PLAN.with(|p| {
+        let mut p = p.borrow_mut();
+        let p = p.as_mut()?;
+        // Windows opened since close too.
+        if p.why != Why::Window {
+            let new: Vec<isize> = cfg::windows().iter().map(|h| h.0 as isize).filter(|h| !p.windows.contains(h)).collect();
+            p.windows.extend(new);
+        }
+        Some(p.windows.clone())
+    });
+    let Some(wins) = wins else { return };
     let wins: Vec<HWND> = wins.into_iter().map(|h| HWND(h as _)).filter(|h| unsafe { IsWindow(Some(*h)) }.as_bool()).collect();
     let now = running(app, &wins);
     let mut done = vec![];
@@ -298,6 +308,12 @@ pub fn tick(app: &'static App) {
                 false
             }
         });
+        // What was started since is waited for as well.
+        for r in &now {
+            if !p.waits.iter().any(|w| (r.hwnd, r.tab) == (w.hwnd, w.tab)) {
+                p.waits.push(r.clone());
+            }
+        }
         p.waits.len()
     });
     for r in done {

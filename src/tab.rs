@@ -83,12 +83,12 @@ pub enum Kind {
 /// A window made when its tab is first shown: what to open, and once open,
 /// the window. Restored terminals start no shell until they are looked at.
 pub struct Lazy<S, T> {
-    pub start: S,
+    pub start: RefCell<S>,
     open: RefCell<Option<Rc<T>>>,
 }
 impl<S, T> Lazy<S, T> {
     pub fn new(start: S) -> Lazy<S, T> {
-        Lazy { start, open: RefCell::new(None) }
+        Lazy { start: RefCell::new(start), open: RefCell::new(None) }
     }
     pub fn get(&self) -> Option<Rc<T>> {
         self.open.borrow().clone()
@@ -136,7 +136,7 @@ impl Tab {
     pub fn other(id: u32, kind: Kind, place: Pidl) -> Tab {
         let title = match &kind {
             Kind::Doc(d) => d.title(),
-            Kind::Terminal(l) => l.start.title.clone().unwrap_or_else(|| "Terminal".into()),
+            Kind::Terminal(l) => l.start.borrow().title.clone().unwrap_or_else(|| "Terminal".into()),
             Kind::Settings(_) => "Settings".to_string(),
             Kind::TaskMan(_) => "Task Manager".to_string(),
             Kind::Folder => place.title(),
@@ -183,9 +183,9 @@ impl Tab {
         match &self.kind {
             Kind::Folder => Some(self.search.borrow().as_ref().map_or_else(|| self.place.borrow().parsing(), |s| s.0.parsing())),
             Kind::Doc(d) => d.kept().then(|| format!("{}{}", crate::session::DOC, d.ghost.borrow())),
-            Kind::Terminal(l) => l.start.session(),
-            Kind::Settings(l) => Some(l.get().map_or_else(|| Page::session_of(&l.start), |p| p.session())),
-            Kind::TaskMan(l) => Some(l.get().map_or_else(|| taskman::Page::session_of(l.start), |p| p.session())),
+            Kind::Terminal(l) => l.get().map_or_else(|| l.start.borrow().clone(), |t| t.spec_now()).session(),
+            Kind::Settings(l) => Some(l.get().map_or_else(|| Page::session_of(&l.start.borrow()), |p| p.session())),
+            Kind::TaskMan(l) => Some(l.get().map_or_else(|| taskman::Page::session_of(*l.start.borrow()), |p| p.session())),
         }
     }
 
@@ -199,7 +199,7 @@ impl Tab {
             Kind::Doc(d) => return d.ensure(rc),
             Kind::Terminal(l) => {
                 if l.get().is_none() {
-                    let t = Terminal::open(app, self.id, l.start.clone(), app.hwnd(), rc)?;
+                    let t = Terminal::open(app, self.id, l.start.borrow().clone(), app.hwnd(), rc)?;
                     *self.title.borrow_mut() = t.title();
                     *l.open.borrow_mut() = Some(t);
                 }
@@ -207,13 +207,13 @@ impl Tab {
             }
             Kind::Settings(l) => {
                 if l.get().is_none() {
-                    *l.open.borrow_mut() = Some(Page::open(app, l.start.clone(), app.hwnd(), rc)?);
+                    *l.open.borrow_mut() = Some(Page::open(app, l.start.borrow().clone(), app.hwnd(), rc)?);
                 }
                 return Ok(());
             }
             Kind::TaskMan(l) => {
                 if l.get().is_none() {
-                    *l.open.borrow_mut() = Some(taskman::Page::open(app, l.start, app.hwnd(), rc)?);
+                    *l.open.borrow_mut() = Some(taskman::Page::open(app, *l.start.borrow(), app.hwnd(), rc)?);
                 }
                 return Ok(());
             }
@@ -243,6 +243,27 @@ impl Tab {
         }
         let p = self.place.borrow().clone();
         self.browse(&p)
+    }
+
+    /// Ends a terminal's shell. `ensure` starts another one, with what this
+    /// one showed.
+    pub fn park(&self) {
+        if let Kind::Terminal(l) = &self.kind
+            && let Some(t) = l.get()
+        {
+            t.keep();
+            *l.start.borrow_mut() = t.spec_now();
+            self.destroy();
+        }
+    }
+    /// The tab is closed for good: what its terminal kept goes too.
+    pub fn forget_kept(&self) {
+        if let Kind::Terminal(l) = &self.kind {
+            let id = l.get().map_or_else(|| l.start.borrow().keep.clone(), |t| t.spec_now().keep);
+            if let Some(id) = id {
+                crate::term::keep::forget(&id);
+            }
+        }
     }
 
     /// Drops the browser; `ensure` builds a new one at the same place.

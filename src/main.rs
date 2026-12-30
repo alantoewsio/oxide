@@ -178,7 +178,10 @@ fn start() -> Result<()> {
             if last.first {
                 let listed: Vec<String> = last.windows.iter().flat_map(|w| &w.1.tabs).filter_map(|t| t.strip_prefix(session::DOC)).map(str::to_string).collect();
                 let mut docs = doc::leftovers(&listed);
-                if settings::is(settings::STARTUP, "continue") {
+                let fresh = !settings::is(settings::STARTUP, "continue");
+                let kept = last.windows.iter().flat_map(|w| &w.1.tabs).filter(|_| !fresh).filter_map(|t| term::Spec::parse(t)?.keep);
+                term::keep::sweep(&kept.collect::<Vec<_>>());
+                if !fresh {
                     for (i, (id, s)) in last.windows.into_iter().enumerate() {
                         if i == 0 && !separate {
                             back = s.tabs.clone();

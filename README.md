@@ -54,6 +54,7 @@ handling, session handling and crash recovery.
 | `assoc.rs` | File type registration, default-app check, New Tab verb, hand-over to a running window, web search |
 | `jump.rs` | The taskbar button's right-click menu |
 | `term/` | Terminal tabs: ConPTY and VT parsing (`alacritty_terminal`), Direct2D drawing, keys |
+| `term/keep.rs`, `run.rs` | What a terminal keeps for the next start; the programs, folder and environment of a shell |
 | `term/config.rs` | Windows Terminal's profiles, schemes and settings, with Oxide's layer on top |
 | `term/pwsh.rs` | Installed and newest PowerShell, install and update through winget |
 | `term/page.rs` | The Settings tab: its menu and the terminal pages |
@@ -183,6 +184,21 @@ pages goes to `terminal.json` in Oxide's folder, which has the same layout
 and is laid over it. The PowerShell page compares the installed PowerShell 7
 with the newest release on GitHub and installs or updates it with winget in a
 terminal tab.
+
+Terminals that were open come back with their text, their folder and, for
+cmd and PowerShell, the environment variables that were changed in them. The
+shell is a new one, so its own variables, functions and aliases are gone.
+
+- PowerShell, Git Bash and WSL tell their folder through a prompt hook, which
+  Oxide passes when it starts them. No profile file is changed, and a profile
+  with a command of its own in its command line is left as it is.
+- Text and environment are in `terms\` in the data folder, encrypted for the
+  Windows account and saved every ten seconds. Closing a tab deletes its file.
+  "Restore terminal contents" on the Startup page turns this off.
+- Closing a tab, a window or Oxide while programs run in terminals asks first
+  and names them. For a window or all of Oxide each tab can be closed or
+  waited for; a bar at the bottom shows what Oxide waits for. In WSL only
+  programs that take the whole screen are noticed.
 
 `assets/terminal-defaults.json` holds Windows Terminal's built-in profiles and
 colour schemes, from its `defaults.json` (MIT licence, Copyright (c) Microsoft

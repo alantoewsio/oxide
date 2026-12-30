@@ -4,7 +4,7 @@ mod actions;
 pub mod dialogs;
 mod hw;
 mod lists;
-mod nt;
+pub mod nt;
 pub mod page;
 mod perf;
 mod proc;

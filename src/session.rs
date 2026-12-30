@@ -160,7 +160,7 @@ pub fn alive(owner: &str) -> bool {
 pub fn become_window(id: Option<String>) {
     let _ = ID.set(id.unwrap_or_else(new_id));
 }
-fn new_id() -> String {
+pub fn new_id() -> String {
     let t = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     format!("{t:x}-{:x}", std::process::id())
 }
