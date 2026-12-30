@@ -6,7 +6,7 @@ description = "A fast, stable file explorer for Windows 11, written in Rust"
 
 [dependencies]
 alacritty_terminal = "0.26"
-polling = "3"
+polling = "3.8"
 serde_json = "1"
 windows-core = "0.101"
 windows-numerics = "0.101"
@@ -50,6 +50,7 @@ features = [
   "Win32_System_Memory",
   "Win32_System_Ole",
   "Win32_System_Performance",
+  "Win32_System_Pipes",
   "Win32_System_Power",
   "Win32_System_ProcessStatus",
   "Win32_System_Recovery",
@@ -75,6 +76,11 @@ features = [
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
 ]
+
+# examples/handoff_client.rs
+[dev-dependencies.windows]
+version = "0.101"
+features = ["Win32_System_Console"]
 
 [build-dependencies]
 embed-manifest = "1"

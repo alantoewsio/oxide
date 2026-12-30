@@ -1798,6 +1798,8 @@ impl App {
                 self.open_tab(p, true);
             }
             // The copy of a terminal starts where the shell is now.
+            // One that Windows handed over can only be there once.
+            Kind::Terminal(l) if l.start.borrow().adopt.is_some() => self.open_terminal(term::Spec::default(), true),
             Kind::Terminal(l) => {
                 let spec = l.get().map_or_else(|| l.start.borrow().clone(), |x| x.spec_now());
                 self.open_terminal(term::Spec { keep: None, ..spec }, true);
@@ -2459,6 +2461,8 @@ impl App {
     /// Some setting changed, in this window or another.
     fn settings_changed(&'static self) {
         cfg::reload();
+        term::handoff::sync(self.hwnd());
+        term::page::refresh();
         let dark = self.theme.get().dark;
         self.theme_changed();
         if self.theme.get().dark == dark {
@@ -3093,12 +3097,19 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
                     let _ = PostMessageW(Some(h), WM_SHOW_TAB, WPARAM(id as usize), LPARAM(0));
                     return Some(LRESULT(1));
                 }
+                if term::handoff::received(l) {
+                    return Some(LRESULT(1));
+                }
                 let Some(paths) = assoc::received(l) else { return None };
                 a.incoming.borrow_mut().extend(paths);
                 let _ = PostMessageW(Some(h), WM_OPEN_DOCS, WPARAM(0), LPARAM(0));
                 return Some(LRESULT(1));
             }
             WM_OPEN_DOCS => a.open_incoming(),
+            term::handoff::WM_ADOPT => {
+                a.open_terminal(term::Spec { adopt: Some(w.0 as u32), ..Default::default() }, true);
+                a.come_forward();
+            }
             WM_CLOSE_TAB => a.close_tab(w.0 as u32),
             WM_LEAVE => a.depart(true),
             m if m == LEAVE_MSG.with(|s| *s) => return Some(LRESULT(a.leave_asked(w.0, l.0))),
@@ -3122,6 +3133,7 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
             }
             WM_DESTROY => {
                 cfg::unmark_active(h);
+                term::handoff::stop(h);
                 PostQuitMessage(0);
             }
             _ => return None,

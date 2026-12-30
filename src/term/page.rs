@@ -8,6 +8,8 @@ use crate::gfx::*;
 use crate::menu::{self, Item, Menu};
 use crate::prefs::{Prefs, Section};
 use crate::term::config::{self, Profile, SCHEME_KEYS, Scope, Settings, color, color_text};
+use crate::settings as cfg;
+use crate::term::handoff::reg::{self, Status};
 use crate::term::{Spec, pwsh};
 use crate::theme::Theme;
 use crate::window::App;
@@ -89,13 +91,24 @@ struct Row {
     kind: Kind,
     reset: Option<Act>,
     swatch: Option<u32>,
+    /// A small outlined word after the label.
+    tag: Option<&'static str>,
+    warn: bool,
 }
 impl Row {
     fn new(label: impl Into<String>, kind: Kind) -> Row {
-        Row { label: label.into(), help: String::new(), kind, reset: None, swatch: None }
+        Row { label: label.into(), help: String::new(), kind, reset: None, swatch: None, tag: None, warn: false }
     }
     fn help(mut self, h: impl Into<String>) -> Row {
         self.help = h.into();
+        self
+    }
+    fn tag(mut self, t: &'static str) -> Row {
+        self.tag = Some(t);
+        self
+    }
+    fn warn(mut self) -> Row {
+        self.warn = true;
         self
     }
     fn height(&self) -> f32 {
@@ -156,6 +169,17 @@ thread_local! {
 }
 fn page() -> Option<Rc<Page>> {
     PAGE.with(|p| p.borrow().upgrade())
+}
+
+/// Shows changes made elsewhere: in another window, or by another program.
+pub fn refresh() {
+    if let Some(p) = page().filter(|p| *p.pg.borrow() == Pg::Startup) {
+        p.rebuild();
+    }
+}
+/// For what is new or needs attention.
+fn orange(t: &Theme) -> C {
+    if t.dark { C(0xffffa44b) } else { C(0xffc75b00) }
 }
 
 /// The page's background, which its tab takes on.
@@ -503,8 +527,9 @@ impl Page {
                 },
             )
             .help("Reopened terminals show their earlier text and get their environment back. It is kept encrypted for your account"),
-            Row::new("Settings", Kind::Header),
         ];
+        v.extend(self.default_terminal_rows());
+        v.push(Row::new("Settings", Kind::Header));
         match &s.wt_file {
             Some(f) => {
                 v.push(Row::new(format!("Profiles and colors come from Windows Terminal's settings:\n{}", f.display()), Kind::Note));
@@ -517,6 +542,62 @@ impl Page {
             None => v.push(Row::new("Windows Terminal's settings weren't found, so Oxide uses Windows Terminal's built-in profiles.", Kind::Note)),
         }
         v.push(Row::new(format!("Changes made here are saved by Oxide, on top of those settings:\n{}", config::overlay_path().display()), Kind::Note));
+        v
+    }
+
+    /// Oxide as the default terminal: the setting, and whether Windows agrees.
+    fn default_terminal_rows(&self) -> Vec<Row> {
+        let a = self.app;
+        let on = cfg::on(cfg::DEFAULT_TERMINAL);
+        let failed = move |r: Result<()>| {
+            if let Err(e) = r {
+                crate::session::log(&format!("default terminal: {e}"));
+                crate::context::report(a, Err(e));
+            }
+        };
+        let set = Rc::new(move |on: bool| {
+            // Off gives the consoles back; on only asks for them below.
+            if !on {
+                failed(reg::unregister());
+            }
+            cfg::set_bool(cfg::DEFAULT_TERMINAL, on);
+        });
+        let mut v = vec![
+            Row::new("Use Oxide as the default terminal", Kind::Toggle { on, set })
+                .tag("Experimental")
+                .help("Programs that would open a console window open a terminal tab here instead"),
+        ];
+        if !on {
+            return v;
+        }
+        v.push(match reg::status() {
+            Status::Ours => Row::new("Oxide is the default terminal. Programs run as administrator still open in their own window.", Kind::Note),
+            Status::Not(who) => Row::new(
+                "Oxide isn't the default terminal yet",
+                Kind::Button {
+                    text: "Make default".into(),
+                    enabled: true,
+                    act: Rc::new(move || {
+                        failed(reg::register());
+                        refresh();
+                    }),
+                },
+            )
+            .warn()
+            .help(format!("New consoles don't open here: {who}")),
+            Status::NoWindowsTerminal => Row::new(
+                "Windows Terminal 1.22 or newer is needed",
+                Kind::Button {
+                    text: "Get it".into(),
+                    enabled: true,
+                    act: Rc::new(move || {
+                        crate::context::run(a.hwnd(), "ms-windows-store://pdp/?ProductId=9N0DX20HK701", "", None);
+                    }),
+                },
+            )
+            .warn()
+            .help("Oxide receives consoles through a part of it"),
+        });
         v
     }
 
@@ -895,12 +976,27 @@ impl Page {
                 p.outline(R::new(lx, rc.y + (rc.h - 24.0) / 2.0, 24.0, 24.0), 4.0, t.line, 1.0);
                 lx += 36.0;
             }
-            let label_w = ctrl.filter(|_| !whole).map_or(rc.w - 32.0, |c| c.x - lx - 44.0);
+            if r.warn {
+                p.outline(rc, 6.0, orange(t), 1.0);
+                p.glyph('\u{E7BA}', R::new(lx - 4.0, rc.y, 24.0, rc.h), orange(t));
+                lx += 32.0;
+            }
+            let mut label_w = ctrl.filter(|_| !whole).map_or(rc.w - 32.0, |c| c.x - lx - 44.0);
+            let help_w = label_w;
+            let ly = if r.help.is_empty() { rc.y + (rc.h - 20.0) / 2.0 } else { rc.y + 12.0 };
+            if let Some(tag) = r.tag {
+                let tw = self.app.gfx.text_width(tag, Font::Small) + 16.0;
+                let x = lx + (self.app.gfx.text_width(&r.label, Font::Body) + 10.0).min(label_w - tw);
+                let pill = R::new(x, ly, tw, 20.0);
+                p.outline(pill, 10.0, orange(t), 1.0);
+                p.text(tag, pill, Font::Small, orange(t), true);
+                label_w -= tw + 10.0;
+            }
             if r.help.is_empty() {
                 p.text(&r.label, R::new(lx, rc.y, label_w, rc.h), Font::Body, t.text, false);
             } else {
                 p.text(&r.label, R::new(lx, rc.y + 12.0, label_w, 20.0), Font::Body, t.text, false);
-                p.text(&r.help, R::new(lx, rc.y + 33.0, label_w, 18.0), Font::Small, t.dim, false);
+                p.text(&r.help, R::new(lx, rc.y + 33.0, help_w, 18.0), Font::Small, t.dim, false);
             }
             if r.reset.is_some()
                 && let Some(c) = ctrl
@@ -1245,6 +1341,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             WM_SETFOCUS => {
                 if let Some(x) = p.shown_prefs() {
                     x.focus();
+                }
+                // Back from Windows Terminal's settings, for example.
+                if cfg::on(cfg::DEFAULT_TERMINAL) {
+                    refresh();
                 }
             }
             WM_LBUTTONUP => {
