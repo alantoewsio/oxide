@@ -61,6 +61,28 @@ the accessibility tree and screenshots of a running Explorer window.
 - `search-ms:` addresses parse, but the hosted browser refuses to navigate to
   them. Oxide uses `ISearchFolderItemFactory`.
 
+### Hover and selection highlights in the hosted file view
+
+- The items are drawn by the `DirectUIHWND` inside the view's own window
+  (`SHELLDLL_DefView`), with visual styles looked up through that outer window.
+- Cause of the missing highlights: Oxide gave the outer window a theme name
+  (`SetWindowTheme`, `DarkMode_Explorer`) in dark theme, and `Explorer` after a
+  change to light. With any name there (also `ItemsView`, `DarkMode_ItemsView`,
+  `DarkMode`) the view draws no hover, selection, column lines or sort arrow.
+  Naming the inner window has no effect. Explorer names neither.
+- Fix: leave both alone. A new view takes its colours from the process's theme
+  (`apply_process`), scroll bars included.
+- A view keeps the colours it was made with. After a theme change
+  `Theme::recolour_views` sets uxtheme's "may be dark" mark on its windows
+  (ordinal 133, undocumented; views made in light theme lack it), then sends
+  `WM_SETTINGCHANGE` ("ImmersiveColorSet") and `WM_THEMECHANGED`. Views share
+  colours: telling one tab after another left a white list with dark theme
+  text in the first, so all tabs take each step together.
+- Checked with captures in all eight views, in both themes and after changing
+  between them. Dark greys equal Explorer's: 0x50 with the focus, 0x33 without.
+  Windows was in dark mode; light mode was simulated with a private registry
+  hive for the test process only. Explorer in light mode was not compared.
+
 ## Known differences from Explorer
 
 - Right-clicking in the navigation pane shows the classic menu.

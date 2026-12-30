@@ -7,7 +7,6 @@ use crate::shell::*;
 use crate::taskman;
 use crate::term::page::{Page, Pg};
 use crate::term::{Spec as TermSpec, Terminal};
-use crate::theme::Theme;
 use crate::update;
 use crate::window::{App, ICON_FILES, ICON_NOTE, ICON_SETTINGS, ICON_TASKMAN, ICON_TERMINAL, own_icon};
 use std::cell::{Cell, RefCell};
@@ -669,12 +668,6 @@ impl IExplorerBrowserEvents_Impl for Host_Impl {
     fn OnNavigationFailed(&self, _: *const ITEMIDLIST) -> Result<()> {
         self.app.navigation_failed(self.id);
         Ok(())
-    }
-}
-
-pub fn view_theme(theme: &Theme, view: HWND) {
-    if theme.dark {
-        theme.apply_control(view);
     }
 }
 
