@@ -3,7 +3,7 @@
 //! file view and navigation pane bring their own accessibility.
 #![allow(non_upper_case_globals)] // Windows names its constants this way.
 use crate::shell::Sta;
-use crate::{menu, window};
+use crate::{extract, menu, window};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
@@ -22,21 +22,30 @@ pub struct El {
     pub checked: bool,
 }
 
-fn elements(h: HWND, is_menu: bool) -> Vec<El> {
-    if is_menu {
-        let all = menu::snapshot(h).into_iter();
-        return all
-            .map(|s| El { name: s.name, key: s.index, kind: UIA_MenuItemControlTypeId, rect: s.rect, enabled: s.enabled, checked: s.checked })
-            .collect();
-    }
-    window::elements()
+/// Whose elements a window has.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Of {
+    Main,
+    Menu,
+    Extraction,
 }
 
-pub fn get_object(h: HWND, w: WPARAM, l: LPARAM, is_menu: bool) -> Option<LRESULT> {
+fn elements(h: HWND, of: Of) -> Vec<El> {
+    match of {
+        Of::Main => window::elements(),
+        Of::Menu => {
+            let all = menu::snapshot(h).into_iter();
+            all.map(|s| El { name: s.name, key: s.index, kind: UIA_MenuItemControlTypeId, rect: s.rect, enabled: s.enabled, checked: s.checked }).collect()
+        }
+        Of::Extraction => extract::panel::elements(),
+    }
+}
+
+pub fn get_object(h: HWND, w: WPARAM, l: LPARAM, of: Of) -> Option<LRESULT> {
     if l.0 as i32 != UiaRootObjectId {
         return None;
     }
-    let p: IRawElementProviderSimple = root(h, is_menu).into();
+    let p: IRawElementProviderSimple = root(h, of).into();
     Some(unsafe { UiaReturnRawElementProvider(h, w, l, &p) })
 }
 
@@ -48,7 +57,7 @@ fn bounds(r: RECT) -> UiaRect {
 struct Root(Sta<RootState>);
 struct RootState {
     h: HWND,
-    is_menu: bool,
+    of: Of,
 }
 impl std::ops::Deref for Root {
     type Target = RootState;
@@ -58,12 +67,12 @@ impl std::ops::Deref for Root {
 }
 impl Root {
     fn child(&self, key: usize) -> IRawElementProviderFragment {
-        Child(Sta::new(ChildState { h: self.h, is_menu: self.is_menu, key })).into()
+        Child(Sta::new(ChildState { h: self.h, of: self.of, key })).into()
     }
 }
 
-fn root(h: HWND, is_menu: bool) -> Root {
-    Root(Sta::new(RootState { h, is_menu }))
+fn root(h: HWND, of: Of) -> Root {
+    Root(Sta::new(RootState { h, of }))
 }
 
 const OPTIONS: ProviderOptions = ProviderOptions(ProviderOptions_ServerSideProvider.0 | ProviderOptions_UseComThreading.0);
@@ -77,7 +86,7 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
     }
     fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
         Ok(match id {
-            UIA_ControlTypePropertyId if self.is_menu => VARIANT::from(UIA_MenuControlTypeId.0),
+            UIA_ControlTypePropertyId if self.of == Of::Menu => VARIANT::from(UIA_MenuControlTypeId.0),
             _ => VARIANT::default(),
         })
     }
@@ -87,7 +96,7 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
 }
 impl IRawElementProviderFragment_Impl for Root_Impl {
     fn Navigate(&self, d: NavigateDirection) -> Result<IRawElementProviderFragment> {
-        let e = elements(self.h, self.is_menu);
+        let e = elements(self.h, self.of);
         let hit = match d {
             NavigateDirection_FirstChild => e.first(),
             NavigateDirection_LastChild => e.last(),
@@ -114,7 +123,7 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
 impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
         let (x, y) = (x as i32, y as i32);
-        let e = elements(self.h, self.is_menu);
+        let e = elements(self.h, self.of);
         let hit = e.iter().rev().find(|e| x >= e.rect.left && x < e.rect.right && y >= e.rect.top && y < e.rect.bottom);
         hit.map(|e| self.child(e.key)).ok_or_else(Error::empty)
     }
@@ -127,7 +136,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
 struct Child(Sta<ChildState>);
 struct ChildState {
     h: HWND,
-    is_menu: bool,
+    of: Of,
     key: usize,
 }
 impl std::ops::Deref for Child {
@@ -139,7 +148,7 @@ impl std::ops::Deref for Child {
 impl Child {
     fn el(&self) -> Result<El> {
         let gone = || Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
-        elements(self.h, self.is_menu).into_iter().find(|e| e.key == self.key).ok_or_else(gone)
+        elements(self.h, self.of).into_iter().find(|e| e.key == self.key).ok_or_else(gone)
     }
 }
 impl IRawElementProviderSimple_Impl for Child_Impl {
@@ -166,11 +175,11 @@ impl IRawElementProviderSimple_Impl for Child_Impl {
 }
 impl IRawElementProviderFragment_Impl for Child_Impl {
     fn Navigate(&self, d: NavigateDirection) -> Result<IRawElementProviderFragment> {
-        let root = root(self.h, self.is_menu);
+        let root = root(self.h, self.of);
         if d == NavigateDirection_Parent {
             return Ok(root.into());
         }
-        let e = elements(self.h, self.is_menu);
+        let e = elements(self.h, self.of);
         let i = e.iter().position(|e| e.key == self.key).ok_or_else(Error::empty)?;
         let hit = match d {
             NavigateDirection_NextSibling => e.get(i + 1),
@@ -198,7 +207,7 @@ impl IRawElementProviderFragment_Impl for Child_Impl {
         Ok(())
     }
     fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
-        Ok(root(self.h, self.is_menu).into())
+        Ok(root(self.h, self.of).into())
     }
 }
 impl IInvokeProvider_Impl for Child_Impl {
@@ -207,7 +216,7 @@ impl IInvokeProvider_Impl for Child_Impl {
         if !self.el()?.enabled {
             return Err(Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTENABLED as i32)));
         }
-        let m = if self.is_menu { menu::WM_PICK } else { window::WM_PRESS };
+        let m = if self.of == Of::Menu { menu::WM_PICK } else { window::WM_PRESS };
         unsafe { PostMessageW(Some(self.h), m, WPARAM(self.key), LPARAM(0)) }
     }
 }

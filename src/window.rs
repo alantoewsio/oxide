@@ -8,7 +8,7 @@ use crate::tab::{Kind, Lazy, Tab, cmd};
 use crate::term::page::Pg;
 use crate::term::{self, config};
 use crate::theme::Theme;
-use crate::{assoc, context, dnd, search, session, taskman, uia};
+use crate::{assoc, context, dnd, extract, search, session, taskman, uia};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
@@ -41,11 +41,17 @@ const WM_FOUND: u32 = WM_APP + 6;
 const WM_OPEN_DOCS: u32 = WM_APP + 7;
 /// Closes tab `wParam` once the current message is done.
 const WM_CLOSE_TAB: u32 = WM_APP + 8;
+/// An encrypted archive waits for its password.
+const WM_PASSWORD: u32 = WM_APP + 20;
+/// Another window asks for tab `wParam` to be shown.
+const WM_SHOW_TAB: u32 = WM_APP + 21;
 const T_STATUS: usize = 1;
 const T_SEARCH: usize = 2;
 const T_SAVE: usize = 3;
 const T_TREE: usize = 4;
 const T_ASSOC: usize = 5;
+const T_EXTRACT: usize = 6;
+const T_RING: usize = 7;
 const EN_CHANGE_CODE: usize = 0x300;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -130,6 +136,8 @@ pub enum Hot {
     Arrow(usize),
     Overflow,
     Address,
+    /// The ring that shows extractions.
+    Ring,
 }
 impl Hot {
     fn key(self) -> usize {
@@ -139,6 +147,7 @@ impl Hot {
             Hot::Address => 3,
             Hot::NewMenu => 4,
             Hot::AppIcon => 5,
+            Hot::Ring => 6,
             Hot::Cmd(c) => 100 + c as usize,
             Hot::Crumb(i) => 1000 + i,
             Hot::Arrow(i) => 2000 + i,
@@ -153,6 +162,7 @@ impl Hot {
             3 => Hot::Address,
             4 => Hot::NewMenu,
             5 => Hot::AppIcon,
+            6 => Hot::Ring,
             100..1000 => Hot::Cmd(*CMDS.get(k - 100)?),
             1000..2000 => Hot::Crumb(k - 1000),
             2000..3000 => Hot::Arrow(k - 2000),
@@ -216,6 +226,7 @@ pub struct App {
     closing: Cell<bool>,
     /// Files and places handed over by another Oxide process, opened after the hand-over.
     incoming: RefCell<Vec<assoc::Incoming>>,
+    extracts: extract::panel::Panel,
 }
 
 thread_local! {
@@ -273,6 +284,7 @@ impl App {
             tree_stale: Cell::new(false),
             closing: Cell::new(false),
             incoming: Default::default(),
+            extracts: Default::default(),
         }));
         APP.set(Some(a));
         let mut active_id = None;
@@ -313,6 +325,9 @@ impl App {
         }
         let first = active_id.or(a.tabs.borrow().first().map(|t| t.id)).unwrap_or(0);
         a.active.set(first);
+        if cfg::windows().is_empty() {
+            extract::sweep();
+        }
         unsafe {
             let inst = GetModuleHandleW(None)?;
             let wc = WNDCLASSEXW {
@@ -321,7 +336,8 @@ impl App {
                 lpfnWndProc: Some(wndproc),
                 hInstance: inst.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hIcon: app_icon(),
+                hIcon: app_icon(SM_CXICON),
+                hIconSm: app_icon(SM_CXSMICON),
                 lpszClassName: w!("OxideWindow"),
                 ..Default::default()
             };
@@ -329,6 +345,7 @@ impl App {
             let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
             CreateWindowExW(Default::default(), w!("OxideWindow"), w!("Oxide"), style, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 760, None, None, Some(inst.into()), None)?;
             a.create_controls()?;
+            a.extracts.create(a.hwnd())?;
             theme.apply_window(a.hwnd());
             a.frame();
             let mut show = SW_SHOWNORMAL;
@@ -353,6 +370,7 @@ impl App {
             let _ = ChangeWindowMessageFilterEx(a.hwnd(), taskman::show_message(), MSGFLT_ALLOW, None);
             // After an update: are text files still Oxide's?
             SetTimer(Some(a.hwnd()), T_ASSOC, 2500, None);
+            SetTimer(Some(a.hwnd()), T_EXTRACT, 100, None);
         }
         Ok(a)
     }
@@ -460,7 +478,132 @@ impl App {
         let full = self.saved_placement.get().is_some();
         let folder = self.current().is_none_or(|t| t.is_folder());
         let top = if full { 0.0 } else if folder { TOP_H } else { TABS_H };
-        R::new(0.0, top, w, (h - top).max(1.0)).px(self.scale())
+        let side = if self.extracts.is_open() && !full && !self.over_details() { self.extracts_width() } else { 0.0 };
+        R::new(0.0, top, w - side, (h - top).max(1.0)).px(self.scale())
+    }
+
+    // ----- extracting archives -----
+
+    pub fn extracts(&self) -> &extract::panel::Panel {
+        &self.extracts
+    }
+    pub fn extract(&'static self, archives: &[std::path::PathBuf]) {
+        self.extracts.start(archives);
+        self.extracts_changed();
+    }
+    fn extracts_width(&self) -> f32 {
+        extract::panel::WIDTH.min(self.size().0 * 0.6)
+    }
+    /// The details or preview pane is there: extractions cover it. The hosted
+    /// view can't be told to hide it without building the view anew.
+    fn over_details(&self) -> bool {
+        let p = self.panes.get();
+        (p.details || p.preview) && self.current().is_some_and(|t| t.is_folder())
+    }
+    fn place_extracts(&self, raise: bool) {
+        let h = self.extracts.hwnd();
+        unsafe {
+            if !self.extracts.is_open() || self.saved_placement.get().is_some() {
+                let _ = ShowWindow(h, SW_HIDE);
+                return;
+            }
+            let mut r = self.body();
+            let mut all = RECT::default();
+            let _ = GetClientRect(self.hwnd(), &mut all);
+            let least = (self.extracts_width() * self.scale()).round() as i32;
+            r.left = all.right - least;
+            r.right = all.right;
+            if self.over_details()
+                && let Some(t) = self.current()
+            {
+                // From where the list of files ends.
+                let mut v = RECT::default();
+                if GetWindowRect(t.view.get(), &mut v).is_ok() {
+                    let mut p = [POINT { x: v.right, y: v.top }];
+                    MapWindowPoints(None, Some(self.hwnd()), &mut p);
+                    r.left = r.left.min(p[0].x.max(all.right / 4));
+                }
+                // The hosted view must not paint over the panel.
+                if let Some(b) = t.window() {
+                    let s = GetWindowLongPtrW(b, GWL_STYLE);
+                    if s & WS_CLIPSIBLINGS.0 as isize == 0 {
+                        SetWindowLongPtrW(b, GWL_STYLE, s | WS_CLIPSIBLINGS.0 as isize);
+                    }
+                }
+            }
+            let mut now = RECT::default();
+            let _ = GetWindowRect(h, &mut now);
+            let mut p = [POINT { x: now.left, y: now.top }, POINT { x: now.right, y: now.bottom }];
+            MapWindowPoints(None, Some(self.hwnd()), &mut p);
+            if raise || !IsWindowVisible(h).as_bool() || (p[0].x, p[0].y, p[1].x, p[1].y) != (r.left, r.top, r.right, r.bottom) {
+                let _ = SetWindowPos(h, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+        }
+    }
+    /// Reads what is being extracted, by any window, and shows it.
+    fn extracts_changed(&'static self) {
+        let was = (self.extracts.is_open(), self.extracts.any());
+        self.extracts.refresh();
+        self.extracts_shown(was);
+        unsafe {
+            if self.extracts.busy() {
+                SetTimer(Some(self.hwnd()), T_EXTRACT, 100, None);
+            }
+            if self.extracts.wants_password() {
+                let _ = PostMessageW(Some(self.hwnd()), WM_PASSWORD, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    fn extracts_shown(&'static self, was: (bool, bool)) {
+        if was != (self.extracts.is_open(), self.extracts.any()) {
+            self.layout();
+        } else {
+            self.place_extracts(false);
+        }
+        self.turn_ring();
+    }
+    /// Shows or hides the panel in this window.
+    pub fn show_extractions(&'static self, on: bool) {
+        let was = (self.extracts.is_open(), self.extracts.any());
+        self.extracts.set_open(on);
+        self.extracts_shown(was);
+    }
+    fn turn_ring(&self) {
+        if !self.extracts.any() {
+            return;
+        }
+        let more = self.extracts.step_ring();
+        let r = {
+            let mut s = self.spots.borrow_mut();
+            let Some(s) = s.iter_mut().find(|s| s.id == Hot::Ring) else { return };
+            s.name = self.extracts.ring_name();
+            s.r.px(self.scale())
+        };
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd()), Some(&r), false);
+            if more {
+                SetTimer(Some(self.hwnd()), T_RING, 16, None);
+            }
+        }
+    }
+    fn folder_tab(&self, folder: &str) -> Option<u32> {
+        let same = |t: &&Rc<Tab>| t.is_folder() && t.search.borrow().is_none() && t.place.borrow().path().is_some_and(|p| p.trim_end_matches('\\').to_lowercase() == folder.trim_end_matches('\\').to_lowercase());
+        // The tab in front first, if several have it open.
+        self.current().filter(|t| same(&t)).or_else(|| self.tabs.borrow().iter().find(same).cloned()).map(|t| t.id)
+    }
+    /// Brings the tab with a folder forward, whichever window has it, or
+    /// opens it in a new tab here.
+    pub fn show_folder(&'static self, folder: &str) {
+        if let Some(id) = self.folder_tab(folder) {
+            return self.activate_tab(id);
+        }
+        if assoc::show_elsewhere(folder) {
+            return;
+        }
+        match Pidl::parse(folder) {
+            Ok(p) => self.open_tab(p, true),
+            Err(e) => context::report(self, Err(e)),
+        }
     }
     pub fn activate(&'static self, id: u32) {
         let Some(t) = self.tab(id) else { return };
@@ -564,7 +707,6 @@ impl App {
             Some((from, _)) => format!("Search Results in {}", from.title()),
             None => p.title(),
         };
-        *t.icon.borrow_mut() = p.small_icon().map(Rc::new);
         t.history.borrow_mut().arrive(p.clone(), |a, b| a.same(b));
         *t.place.borrow_mut() = p;
         if id == self.active.get() {
@@ -848,6 +990,7 @@ impl App {
             Hot::NewMenu => self.new_tab_menu(),
             Hot::AppIcon => self.new_window_menu(),
             Hot::Address => self.begin_edit(),
+            Hot::Ring => self.show_extractions(!self.extracts.is_open()),
             Hot::Crumb(i) => {
                 let p = self.crumbs.borrow().get(i).map(|c| c.pidl.clone());
                 if let Some(p) = p {
@@ -954,11 +1097,26 @@ impl App {
     }
     pub fn toggle_details(&'static self) {
         let p = self.panes.get();
+        if self.reveal_pane(p.details) {
+            return;
+        }
         self.set_panes(Panes { details: !p.details, preview: false, ..p });
     }
     pub fn toggle_preview(&'static self) {
         let p = self.panes.get();
+        if self.reveal_pane(p.preview) {
+            return;
+        }
         self.set_panes(Panes { preview: !p.preview, details: false, ..p });
+    }
+    /// Extractions share the panes' place and make room for one that is asked
+    /// for. True if that is all it takes, the pane being there already.
+    fn reveal_pane(&'static self, there: bool) -> bool {
+        let covered = self.extracts.is_open();
+        if covered {
+            self.show_extractions(false);
+        }
+        covered && there
     }
     /// The hosted frame reads pane visibility only when it is created.
     pub fn set_panes(&'static self, p: Panes) {
@@ -1051,6 +1209,7 @@ impl App {
         if let Some(t) = self.current() {
             t.set_rect(self.body());
         }
+        self.place_extracts(true);
         self.repaint();
     }
 
@@ -1066,7 +1225,14 @@ impl App {
         let mut add = |r: R, id: Hot, name: &str, enabled: bool| v.push(Spot { r, id, name: name.to_string(), enabled });
         let tabs = self.tabs.borrow();
         add(R::new(4.0, 8.0, ICON_W, 32.0), Hot::AppIcon, "Open a new window", true);
-        let tw = ((w - CAPTION_W - 84.0 - ICON_W) / tabs.len().max(1) as f32).clamp(40.0, 248.0);
+        let ring = self.extracts.any();
+        let folder = self.current().is_none_or(|t| t.is_folder());
+        // Tabs without a command bar have the ring in the tab strip.
+        let kept = if ring && !folder { 40.0 } else { 0.0 };
+        if kept > 0.0 {
+            add(R::new(w - CAPTION_W - 40.0, 2.0, 36.0, 36.0), Hot::Ring, &self.extracts.ring_name(), true);
+        }
+        let tw = ((w - CAPTION_W - 84.0 - ICON_W - kept) / tabs.len().max(1) as f32).clamp(40.0, 248.0);
         let mut x = 4.0 + ICON_W;
         for t in tabs.iter() {
             add(R::new(x, 8.0, tw, 32.0), Hot::Tab(t.id), &t.title.borrow(), true);
@@ -1145,15 +1311,19 @@ impl App {
             (s.bin, Cmd::RestoreAll, "Restore all items"),
         ] {
             let cw = self.gfx.text_width(n, Font::Body) + 48.0;
-            if on && x + cw < w - 160.0 {
+            if on && x + cw < w - 160.0 - if ring { 44.0 } else { 0.0 } {
                 cmds.push((x, cw, c, n, s.items > 0));
                 x += cw + 4.0;
             }
         }
         cmds.push((x, 48.0, Cmd::More, "See more", true));
         let right = w - 95.0 - 44.0;
+        let free = right - if ring { 44.0 } else { 0.0 };
+        if ring {
+            add(R::new(free, CMD_Y + 5.0, 40.0, 38.0), Hot::Ring, &self.extracts.ring_name(), true);
+        }
         for (x, cw, c, n, on) in cmds {
-            if x + cw <= right || matches!(c, Cmd::New) {
+            if x + cw <= free || matches!(c, Cmd::New) {
                 add(R::new(x, CMD_Y + 5.0, cw, 38.0), Hot::Cmd(c), n, on);
             }
         }
@@ -1271,7 +1441,7 @@ impl App {
                 }
                 // Placed like the icon of a tab that isn't selected; it never lights up.
                 Hot::AppIcon => {
-                    if let Some(i) = oxide_icon() {
+                    if let Some(i) = own_icon(ICON_OXIDE) {
                         p.image(&i, R::new(r.x + 12.0, r.y + 8.0, 16.0, 16.0), 1.0);
                     }
                 }
@@ -1284,6 +1454,13 @@ impl App {
                     p.glyph_small('\u{E70D}', r, t.text);
                 }
                 Hot::Address => {}
+                Hot::Ring => {
+                    if self.extracts.is_open() {
+                        p.round(r, 4.0, t.press);
+                    }
+                    self.back(p, s, t);
+                    self.extracts.draw_ring(p, r, t, t.text);
+                }
                 Hot::Overflow => {
                     self.back(p, s, t);
                     p.glyph_small('\u{E712}', r, c);
@@ -1779,6 +1956,7 @@ impl App {
             t.apply_process();
             t.apply_window(self.hwnd());
             self.control_theme();
+            self.extracts.repaint();
             for tab in self.tabs.borrow().iter() {
                 t.apply_control(tab.view.get());
                 if let Some(p) = tab.page() {
@@ -1954,10 +2132,16 @@ impl App {
             && let Some(d) = t.doc()
         {
             *t.title.borrow_mut() = d.title();
-            if t.icon.borrow().is_none()
+            // Once saved, it gets its file's icon.
+            let new = match (&*t.icon.borrow(), own_icon(ICON_NOTE)) {
+                (Some(i), Some(note)) => Rc::ptr_eq(i, &note),
+                (i, _) => i.is_none(),
+            };
+            if new
                 && let Some(p) = d.path.borrow().as_ref()
+                && let Some(i) = Pidl::parse(&p.to_string_lossy()).ok().and_then(|p| p.small_icon())
             {
-                *t.icon.borrow_mut() = Pidl::parse(&p.to_string_lossy()).ok().and_then(|p| p.small_icon()).map(Rc::new);
+                *t.icon.borrow_mut() = Some(Rc::new(i));
             }
             if id == self.active.get() {
                 self.place_changed();
@@ -2116,27 +2300,18 @@ impl App {
             items.push(it);
         }
         items.push(Item::sep());
-        let mut files = Item::new("File Explorer", '\u{EC50}', move || self.new_tab()).accel("Ctrl+T");
-        if let Some(img) = session::home().ok().and_then(|p| p.small_icon()) {
-            files.icon = menu::Icon::Image(Rc::new(img));
-        }
-        items.push(files);
-        items.push(Item::new("Text document", '\u{E8A5}', move || self.open_doc(Spec::default(), true)));
-        items.push(Item::new("Task Manager", '\u{E9D9}', move || self.open_taskman(None)));
+        items.push(with_icon(Item::new("File Explorer", '\u{EC50}', move || self.new_tab()).accel("Ctrl+T"), ICON_FILES));
+        items.push(with_icon(Item::new("Text document", '\u{E8A5}', move || self.open_doc(Spec::default(), true)), ICON_NOTE));
+        items.push(with_icon(Item::new("Task Manager", '\u{E9D9}', move || self.open_taskman(None)), ICON_TASKMAN));
         items.push(Item::sep());
-        items.push(Item::new("Settings", '\u{E713}', move || self.open_settings(None)).accel("Ctrl+,"));
+        items.push(with_icon(Item::new("Settings", '\u{E713}', move || self.open_settings(None)).accel("Ctrl+,"), ICON_SETTINGS));
         self.dropdown(Hot::NewMenu, items);
     }
     /// The app icon's menu: a new window with one tab of the chosen kind.
     fn new_window_menu(&'static self) {
-        let entry = |(title, glyph, place): (&str, char, &'static str)| Item::new(title, glyph, move || session::spawn_window(place));
-        let mut items: Vec<Item> = NEW_WINDOWS.into_iter().map(entry).collect();
-        if let Some(img) = session::home().ok().and_then(|p| p.small_icon()) {
-            items[0].icon = menu::Icon::Image(Rc::new(img));
-        }
-        if let Some(img) = terminal_icon() {
-            items[1].icon = menu::Icon::Image(img);
-        }
+        let icons = [ICON_FILES, ICON_TERMINAL, ICON_NOTE, ICON_TASKMAN, ICON_SETTINGS];
+        let entry = |((title, glyph, place), icon): ((&str, char, &'static str), usize)| with_icon(Item::new(title, glyph, move || session::spawn_window(place)), icon);
+        let mut items: Vec<Item> = NEW_WINDOWS.into_iter().zip(icons).map(entry).collect();
         items.insert(items.len() - 1, Item::sep());
         self.dropdown(Hot::AppIcon, items);
     }
@@ -2210,30 +2385,43 @@ impl App {
     }
 }
 
-/// The rusted terminal icon (see build.rs) for terminal tabs.
+/// The icon resources, as build.rs numbers them: the program's own, then the
+/// kinds of tab.
+pub const ICON_OXIDE: usize = 1;
+pub const ICON_TERMINAL: usize = 2;
+pub const ICON_FILES: usize = 3;
+pub const ICON_NOTE: usize = 4;
+pub const ICON_TASKMAN: usize = 5;
+pub const ICON_SETTINGS: usize = 6;
+
 pub fn terminal_icon() -> Option<Rc<Image>> {
-    thread_local! {
-        static ICON: RefCell<Option<Rc<Image>>> = const { RefCell::new(None) };
-    }
-    ICON.with(|i| own_icon(i, 2))
-}
-/// Oxide's own icon.
-fn oxide_icon() -> Option<Rc<Image>> {
-    thread_local! {
-        static ICON: RefCell<Option<Rc<Image>>> = const { RefCell::new(None) };
-    }
-    ICON.with(|i| own_icon(i, 1))
+    own_icon(ICON_TERMINAL)
 }
 /// An icon resource of this program, loaded once.
-fn own_icon(i: &RefCell<Option<Rc<Image>>>, id: usize) -> Option<Rc<Image>> {
-    if i.borrow().is_none() {
-        let h = unsafe {
-            let inst = GetModuleHandleW(None).ok()?;
-            LoadImageW(Some(inst.into()), PCWSTR(id as _), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR).ok()?
-        };
-        *i.borrow_mut() = Image::from_icon(HICON(h.0)).map(Rc::new);
+pub fn own_icon(id: usize) -> Option<Rc<Image>> {
+    thread_local! {
+        static ICONS: RefCell<[Option<Rc<Image>>; 6]> = const { RefCell::new([const { None }; 6]) };
     }
-    i.borrow().clone()
+    ICONS.with(|l| {
+        let slot = &mut l.borrow_mut()[id - 1];
+        if slot.is_none() {
+            *slot = Image::from_icon(load_icon(id, 32)).map(Rc::new);
+        }
+        slot.clone()
+    })
+}
+fn load_icon(id: usize, size: i32) -> HICON {
+    unsafe {
+        let Ok(inst) = GetModuleHandleW(None) else { return HICON::default() };
+        LoadImageW(Some(inst.into()), PCWSTR(id as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR).map_or(HICON::default(), |h| HICON(h.0))
+    }
+}
+/// A menu item with one of this program's icons in place of its glyph.
+fn with_icon(mut it: Item, id: usize) -> Item {
+    if let Some(i) = own_icon(id) {
+        it.icon = menu::Icon::Image(i);
+    }
+    it
 }
 
 /// Shells typed into the address bar open as terminal tabs in this folder.
@@ -2271,6 +2459,7 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 thread_local! {
     static SETTINGS_MSG: u32 = cfg::changed_message();
     static TASKMAN_MSG: u32 = taskman::show_message();
+    static EXTRACT_MSG: u32 = extract::message();
 }
 
 fn addr_rect(w: f32) -> R {
@@ -2313,12 +2502,9 @@ fn class_of(h: HWND) -> String {
     let n = unsafe { GetClassNameW(h, &mut b) } as usize;
     String::from_utf16_lossy(&b[..n])
 }
-fn app_icon() -> HICON {
-    let mut h = HICON::default();
-    unsafe {
-        let _ = SHDefExtractIconW(w!("imageres.dll"), -3, 0, Some(&mut h), None, 32);
-    }
-    h
+/// The window's icon (taskbar, Alt+Tab), at the size Windows wants.
+fn app_icon(metric: SYSTEM_METRICS_INDEX) -> HICON {
+    load_icon(ICON_OXIDE, unsafe { GetSystemMetrics(metric) })
 }
 
 /// What the accessibility tree reports for the main window.
@@ -2548,6 +2734,8 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
                         }
                     }
                     T_ASSOC => assoc::check_after_update(h),
+                    T_EXTRACT => a.extracts_changed(),
+                    T_RING => a.turn_ring(),
                     _ => return None,
                 }
             }
@@ -2577,11 +2765,16 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
                     t.focus_view();
                 }
             }
-            WM_GETOBJECT => return uia::get_object(h, w, l, false),
+            WM_GETOBJECT => return uia::get_object(h, w, l, uia::Of::Main),
             WM_COPYDATA => {
                 // Another Oxide process hands over files or places; open them after it returns.
                 if a.closing.get() {
                     return None;
+                }
+                if let Some(f) = assoc::asked_to_show(l) {
+                    let id = a.folder_tab(&f)?;
+                    let _ = PostMessageW(Some(h), WM_SHOW_TAB, WPARAM(id as usize), LPARAM(0));
+                    return Some(LRESULT(1));
                 }
                 let Some(paths) = assoc::received(l) else { return None };
                 a.incoming.borrow_mut().extend(paths);
@@ -2590,6 +2783,15 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
             }
             WM_OPEN_DOCS => a.open_incoming(),
             WM_CLOSE_TAB => a.close_tab(w.0 as u32),
+            WM_PASSWORD => {
+                a.extracts.ask_password(a);
+                a.extracts_changed();
+            }
+            WM_SHOW_TAB => {
+                a.come_forward();
+                a.activate_tab(w.0 as u32);
+            }
+            m if m == EXTRACT_MSG.with(|s| *s) => a.extracts_changed(),
             taskman::WM_TRAY => taskman::tray_event(a, l),
             m if m == SETTINGS_MSG.with(|s| *s) => a.settings_changed(),
             m if m == TASKMAN_MSG.with(|s| *s) => return Some(LRESULT(a.taskman_asked(w.0) as isize)),
@@ -2615,7 +2817,7 @@ mod tests {
     use super::*;
     #[test]
     fn element_keys_round_trip() {
-        let mut all = vec![Hot::AppIcon, Hot::NewTab, Hot::NewMenu, Hot::Overflow, Hot::Address, Hot::Crumb(3), Hot::Arrow(4), Hot::Tab(7), Hot::Close(7)];
+        let mut all = vec![Hot::AppIcon, Hot::NewTab, Hot::NewMenu, Hot::Overflow, Hot::Address, Hot::Ring, Hot::Crumb(3), Hot::Arrow(4), Hot::Tab(7), Hot::Close(7)];
         all.extend(CMDS.map(Hot::Cmd));
         for h in all {
             assert_eq!(Hot::from_key(h.key()), Some(h));

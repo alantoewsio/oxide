@@ -1,4 +1,4 @@
-//! One modal window for every question Task Manager asks: text, fields,
+//! One modal window for every question Task Manager and extracting ask: text, fields,
 //! check boxes, a table of facts and buttons, in Oxide's own style.
 use crate::gfx::*;
 use crate::term::page::colors;
@@ -89,7 +89,7 @@ pub fn tell(app: &'static App, head: &str, text: &str) {
 }
 
 /// Breaks text into lines no wider than `w`.
-fn wrap(g: &Gfx, s: &str, w: f32) -> Vec<String> {
+pub fn wrap(g: &Gfx, s: &str, w: f32) -> Vec<String> {
     let mut v = vec![];
     for para in s.lines() {
         let mut line = String::new();

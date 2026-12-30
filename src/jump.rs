@@ -2,6 +2,7 @@
 //! Every entry runs `oxide.exe --tab <place>`, which hands the tab to the
 //! most recently active window or, without one, opens a window for it.
 use crate::session;
+use crate::window::{ICON_FILES, ICON_NOTE, ICON_TASKMAN, ICON_TERMINAL};
 use windows::Win32::Storage::EnhancedStorage::PKEY_Title;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
@@ -13,14 +14,12 @@ use windows::core::*;
 /// Ties windows, the Start menu shortcut and the jump list together.
 pub const APP_ID: PCWSTR = w!("Oxide.FileExplorer");
 
-/// An icon: a file in the Windows folder, or Oxide itself, and the index in it.
-type Icon = (Option<&'static str>, i32);
-/// Title, place, tooltip and icon.
-const ENTRIES: [(&str, &str, &str, Icon); 4] = [
-    ("New files", "oxide:home", "Browse files and folders", (Some(r"System32\imageres.dll"), -3)),
-    ("New note", "oxide:note", "Write an empty document", (Some(r"System32\imageres.dll"), -102)),
-    ("New terminal", "oxide:terminal", "Open the default terminal profile", (None, -2)),
-    ("Task Manager", "oxide:taskmgr", "Show the Task Manager", (Some(r"System32\Taskmgr.exe"), 0)),
+/// Title, place, tooltip and icon (its number in this program).
+const ENTRIES: [(&str, &str, &str, usize); 4] = [
+    ("New files", "oxide:home", "Browse files and folders", ICON_FILES),
+    ("New note", "oxide:note", "Write an empty document", ICON_NOTE),
+    ("New terminal", "oxide:terminal", "Open the default terminal profile", ICON_TERMINAL),
+    ("Task Manager", "oxide:taskmgr", "Show the Task Manager", ICON_TASKMAN),
 ];
 
 /// Writes the menu, on a thread of its own: Windows keeps it on disk, and no
@@ -39,10 +38,9 @@ pub fn refresh() {
 fn write() -> Result<()> {
     let exe = std::env::current_exe().map_err(|_| Error::from_thread())?;
     let exe = HSTRING::from(exe.as_os_str());
-    let windows = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
     unsafe {
         let tasks: IObjectCollection = CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
-        for (title, place, tip, (file, index)) in ENTRIES {
+        for (title, place, tip, icon) in ENTRIES {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             link.SetPath(&exe)?;
             link.SetArguments(&HSTRING::from(format!("--tab {place}")))?;
@@ -50,8 +48,7 @@ fn write() -> Result<()> {
             if let Ok(home) = std::env::var("USERPROFILE") {
                 link.SetWorkingDirectory(&HSTRING::from(home))?;
             }
-            let icon = file.map_or(exe.clone(), |f| HSTRING::from(format!(r"{windows}\{f}")));
-            link.SetIconLocation(&icon, index)?;
+            link.SetIconLocation(&exe, -(icon as i32))?;
             let store: IPropertyStore = link.cast()?;
             store.SetValue(&PKEY_Title, &PROPVARIANT::from(title))?;
             store.Commit()?;
