@@ -112,3 +112,48 @@ names, icons or assets.
 - "Open in Terminal" from the classic menu ("Show more options") opens
   Windows Terminal.
 - Visual Studio profiles appear only if `vswhere` finds an installation.
+
+## The Task Manager tab
+
+Studied in Task Manager 10.0.26100.10248 (`Taskmgr.exe`, SHA-256
+`a582d5de...58f7`). Nothing was copied but texts, layout and behaviour; the
+glyphs are from the system's icon font.
+
+| File | Facts | REA evidence ID starts with |
+| --- | --- | --- |
+| Taskmgr.exe.mui | menus, strings | `ev_9ac274c0` |
+| Taskmgr.exe | resources | `ev_7b8af51a` |
+| Taskmgr.exe.mun | resources | `ev_46088708` |
+| Taskmgr.exe | imports | `ev_0018cef6` |
+| TaskManagerDataLayer.dll | imports | `ev_e0e2c439` |
+
+### Observed
+
+- Every right-click menu, with order, texts and access keys, from the menu
+  resources; column names and page texts from the strings and from the `.pri`
+  files in `SystemResources\Windows.UI.TaskManager`.
+- App history comes from `SruQueryStats` in `srumapi.dll`.
+- Live kernel dumps: `NtSystemDebugControl` class 0x25, version 2, bug check
+  0x161; flags 4 (user pages), 8 (abort if memory is short), 0x10 (selective),
+  read from the instructions at 0x14017bea0 to 0x14017bf7e.
+
+### Inferred
+
+- Which menu entries are hidden or greyed when, how child processes are
+  grouped under an app, and that "Minimize on use" is on by default.
+- "Power usage" is Oxide's own estimate from processor, disk and graphics use.
+
+### Unknown or not checked
+
+- Creating a live kernel dump, signing users off, disconnecting them, stopping
+  services and changing startup apps were written but not run.
+- Startup impact needs administrator rights to read; unelevated it says
+  "Not measured".
+- "Enterprise context" is always empty.
+- The resources also name a Home and an Agents page, which this version of
+  Windows does not show. Oxide leaves them out.
+
+### Known differences
+
+- "Provide feedback" opens Feedback Hub without the process filled in.
+- "Always on top" holds while the Task Manager is the tab in front.

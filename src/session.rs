@@ -105,6 +105,13 @@ pub fn spawn(place: &str) {
     }
 }
 
+/// A window with only this tab: it leaves unsaved work of earlier windows alone.
+pub fn spawn_window(place: &str) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).args(["--new-window", place]).spawn();
+    }
+}
+
 /// A window of its own for an empty document.
 pub fn spawn_editor() {
     if let Ok(exe) = std::env::current_exe() {

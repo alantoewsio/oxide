@@ -4,6 +4,7 @@ use crate::doc::Doc;
 use crate::gfx::Image;
 use crate::settings::{self as cfg};
 use crate::shell::*;
+use crate::taskman;
 use crate::term::page::{Page, Pg};
 use crate::term::{Spec as TermSpec, Terminal};
 use crate::theme::Theme;
@@ -69,13 +70,14 @@ impl<T> History<T> {
     }
 }
 
-/// What a tab shows: a folder (Explorer's view), a document, a terminal or
-/// the settings.
+/// What a tab shows: a folder (Explorer's view), a document, a terminal, the
+/// settings or the Task Manager.
 pub enum Kind {
     Folder,
     Doc(Rc<Doc>),
     Terminal(Lazy<TermSpec, Terminal>),
     Settings(Lazy<Pg, Page>),
+    TaskMan(Lazy<taskman::Tp, taskman::Page>),
 }
 
 /// A window made when its tab is first shown: what to open, and once open,
@@ -108,6 +110,8 @@ pub struct Tab {
     /// The results folder of that search.
     pub results: RefCell<Option<Pidl>>,
     pub view: Cell<HWND>,
+    /// An item to select once the folder is shown.
+    pub select: RefCell<Option<Pidl>>,
 }
 
 impl Tab {
@@ -124,6 +128,7 @@ impl Tab {
             search: RefCell::new(None),
             results: RefCell::new(None),
             view: Cell::new(HWND::default()),
+            select: RefCell::new(None),
         }
     }
 
@@ -133,6 +138,7 @@ impl Tab {
             Kind::Doc(d) => d.title(),
             Kind::Terminal(l) => l.start.title.clone().unwrap_or_else(|| "Terminal".into()),
             Kind::Settings(_) => "Settings".to_string(),
+            Kind::TaskMan(_) => "Task Manager".to_string(),
             Kind::Folder => place.title(),
         };
         let icon = match &kind {
@@ -154,11 +160,15 @@ impl Tab {
     pub fn page(&self) -> Option<Rc<Page>> {
         if let Kind::Settings(l) = &self.kind { l.get() } else { None }
     }
-    /// The window of a terminal or settings tab, once it is open.
+    pub fn taskman(&self) -> Option<Rc<taskman::Page>> {
+        if let Kind::TaskMan(l) = &self.kind { l.get() } else { None }
+    }
+    /// The window of a terminal, settings or Task Manager tab, once it is open.
     fn pane(&self) -> Option<HWND> {
         match &self.kind {
             Kind::Terminal(l) => l.get().map(|t| t.hwnd()),
             Kind::Settings(l) => l.get().map(|p| p.hwnd()),
+            Kind::TaskMan(l) => l.get().map(|p| p.hwnd()),
             _ => None,
         }
     }
@@ -171,6 +181,7 @@ impl Tab {
             Kind::Doc(_) => None,
             Kind::Terminal(l) => l.start.session(),
             Kind::Settings(l) => Some(l.get().map_or_else(|| Page::session_of(&l.start), |p| p.session())),
+            Kind::TaskMan(l) => Some(l.get().map_or_else(|| taskman::Page::session_of(l.start), |p| p.session())),
         }
     }
 
@@ -193,6 +204,12 @@ impl Tab {
             Kind::Settings(l) => {
                 if l.get().is_none() {
                     *l.open.borrow_mut() = Some(Page::open(app, l.start.clone(), app.hwnd(), rc)?);
+                }
+                return Ok(());
+            }
+            Kind::TaskMan(l) => {
+                if l.get().is_none() {
+                    *l.open.borrow_mut() = Some(taskman::Page::open(app, l.start, app.hwnd(), rc)?);
                 }
                 return Ok(());
             }
@@ -240,6 +257,12 @@ impl Tab {
                 }
                 return;
             }
+            Kind::TaskMan(l) => {
+                if let Some(p) = l.open.borrow_mut().take() {
+                    p.destroy();
+                }
+                return;
+            }
             Kind::Folder => {}
         }
         let b = self.browser.borrow_mut().take();
@@ -266,7 +289,7 @@ impl Tab {
     pub fn set_rect(&self, rc: RECT) {
         match &self.kind {
             Kind::Doc(d) => return d.set_rect(rc),
-            Kind::Terminal(_) | Kind::Settings(_) => {
+            Kind::Terminal(_) | Kind::Settings(_) | Kind::TaskMan(_) => {
                 if let Some(h) = self.pane() {
                     unsafe {
                         let _ = MoveWindow(h, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, true);
@@ -292,7 +315,7 @@ impl Tab {
     pub fn show(&self, on: bool) {
         match &self.kind {
             Kind::Doc(d) => return d.show(on),
-            Kind::Terminal(_) | Kind::Settings(_) | Kind::Folder => {}
+            Kind::Terminal(_) | Kind::Settings(_) | Kind::TaskMan(_) | Kind::Folder => {}
         }
         if let Some(h) = self.window() {
             unsafe {
@@ -310,7 +333,7 @@ impl Tab {
     pub fn focus_view(&self) {
         match &self.kind {
             Kind::Doc(d) => return d.focus(),
-            Kind::Terminal(_) | Kind::Settings(_) => {
+            Kind::Terminal(_) | Kind::Settings(_) | Kind::TaskMan(_) => {
                 if let Some(h) = self.pane() {
                     unsafe {
                         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(h));
@@ -388,6 +411,17 @@ impl Tab {
             let mask = (FWF_SINGLECLICKACTIVATE.0 | FWF_CHECKSELECT.0) as u32;
             unsafe {
                 let _ = v.SetCurrentFolderFlags(mask, on as u32);
+            }
+        }
+    }
+
+    /// Selects the item asked for before the folder was shown.
+    pub fn select_asked(&self) {
+        let Some(p) = self.select.borrow_mut().take() else { return };
+        if let Some(v) = self.shell_view() {
+            let flags = SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0;
+            unsafe {
+                let _ = v.SelectItem(ILFindLastID(p.ptr()), flags as u32);
             }
         }
     }

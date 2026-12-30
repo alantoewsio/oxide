@@ -1,4 +1,5 @@
-//! The Settings tab: its menu, Oxide's own pages (Editor and File browsing,
+//! The Settings tab: its menu, Oxide's own pages (Editor, File browsing and
+//! Task Manager,
 //! drawn by prefs.rs inside this window), Windows Terminal's settings pages
 //! (Startup, Interaction, Color schemes, Actions, Profiles), and a page that
 //! installs and updates PowerShell. Terminal values are shown as the terminal
@@ -30,6 +31,7 @@ const WM_PWSH: u32 = WM_APP + 41;
 pub enum Pg {
     Editor,
     Browsing,
+    TaskManager,
     Startup,
     Interaction,
     Schemes,
@@ -43,6 +45,7 @@ impl Pg {
     pub fn parse(s: &str) -> Pg {
         match s {
             "browsing" => Pg::Browsing,
+            "taskmgr" => Pg::TaskManager,
             "startup" => Pg::Startup,
             "interaction" => Pg::Interaction,
             "schemes" => Pg::Schemes,
@@ -58,6 +61,7 @@ impl Pg {
         match self {
             Pg::Editor => Some(Section::Editor),
             Pg::Browsing => Some(Section::Browsing),
+            Pg::TaskManager => Some(Section::TaskManager),
             _ => None,
         }
     }
@@ -222,6 +226,7 @@ impl Page {
             Pg::Profile(g) => g.clone(),
             Pg::Editor => "editor".into(),
             Pg::Browsing => "browsing".into(),
+            Pg::TaskManager => "taskmgr".into(),
         };
         format!("oxide:settings|{id}")
     }
@@ -290,7 +295,7 @@ impl Page {
         *self.nav.borrow_mut() = self.nav_items(&s);
         let pg = self.pg.borrow().clone();
         let rows = match &pg {
-            Pg::Editor | Pg::Browsing => vec![],
+            Pg::Editor | Pg::Browsing | Pg::TaskManager => vec![],
             Pg::Startup => self.startup_rows(&s),
             Pg::Interaction => self.interaction_rows(&s),
             Pg::Schemes => self.scheme_list(&s),
@@ -349,6 +354,7 @@ impl Page {
         let mut v = vec![
             n("Editor", '\u{E70F}', Pg::Editor),
             n("File browsing", '\u{EC50}', Pg::Browsing),
+            n("Task Manager", '\u{E9D9}', Pg::TaskManager),
             head("Terminal"),
             n("Startup", '\u{E7B5}', Pg::Startup),
             n("Interaction", '\u{E7C9}', Pg::Interaction),
@@ -956,6 +962,7 @@ impl Page {
         match &*self.pg.borrow() {
             Pg::Editor => "Editor".into(),
             Pg::Browsing => "File browsing".into(),
+            Pg::TaskManager => "Task Manager".into(),
             Pg::Startup => "Startup".into(),
             Pg::Interaction => "Interaction".into(),
             Pg::Schemes => "Color schemes".into(),

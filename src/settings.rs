@@ -9,6 +9,7 @@ use crate::shell::data_dir;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use windows::Win32::Foundation::*;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
@@ -111,6 +112,37 @@ pub const DEFS: &[Def] = &[
     d("search.sysdirs", "1"),
     d("search.compressed", "0"),
     d("search.contents", "0"),
+    // Task Manager: its settings page
+    d("task.start", "processes"),
+    d("task.speed", "normal"),
+    d("task.ontop", "0"),
+    d("task.minimize", "1"),
+    d("task.hide", "0"),
+    d("task.fullname", "0"),
+    d("task.allhistory", "0"),
+    d("task.askeco", "1"),
+    d("task.dump.abort", "1"),
+    d("task.dump.hypervisor", "0"),
+    d("task.dump.nonessential", "0"),
+    d("task.dump.user", "0"),
+    // Task Manager: how its pages are arranged
+    d("task.group", "1"),
+    d("task.memory", "values"),
+    d("task.disk", "values"),
+    d("task.network", "values"),
+    d("task.kernel", "0"),
+    d("task.cpugraph", "overall"),
+    d("task.gpugraph", "multiple"),
+    d("task.graphs", "1"),
+    d("task.nav", "1"),
+    d("task.columns.processes", ""),
+    d("task.columns.history", ""),
+    d("task.columns.startup", ""),
+    d("task.columns.users", ""),
+    d("task.columns.details", ""),
+    d("task.columns.services", ""),
+    // When the app history was last cleared, not a preference
+    d("taskhistory.since", ""),
     d(BAG, "0"),
     d(VIEW_MODE, ""),
     d(CHECKED_BUILD, ""),
@@ -193,7 +225,20 @@ pub fn reload() {
 pub fn changed_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("Oxide.SettingsChanged")) }
 }
-/// All top-level Oxide windows, the most recently active first (z-order).
+const ACTIVE: PCWSTR = w!("Oxide.LastActive");
+/// Notes on the window itself, for other processes, that it was active now.
+pub fn mark_active(h: HWND) {
+    unsafe {
+        let _ = SetPropW(h, ACTIVE, Some(HANDLE(GetTickCount64() as _)));
+    }
+}
+pub fn unmark_active(h: HWND) {
+    unsafe {
+        let _ = RemovePropW(h, ACTIVE);
+    }
+}
+/// All top-level Oxide windows, the most recently active first. The z-order
+/// alone would not do: minimizing puts a window last, "always on top" first.
 pub fn windows() -> Vec<HWND> {
     let mut v = vec![];
     let mut after = None;
@@ -202,6 +247,7 @@ pub fn windows() -> Vec<HWND> {
             v.push(h);
             after = Some(h);
         }
+        v.sort_by_key(|h| std::cmp::Reverse(GetPropW(*h, ACTIVE).0 as usize));
     }
     v
 }

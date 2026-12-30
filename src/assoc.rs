@@ -19,6 +19,8 @@ use windows::core::*;
 
 /// Tag of the WM_COPYDATA message that carries files to open.
 pub const COPY_OPEN: usize = 0x4F58_4454;
+/// The same for places: folders and `oxide:` tabs.
+const COPY_PLACES: usize = 0x4F58_4455;
 pub const PROG_TEXT: &str = "Oxide.Text";
 pub const PROG_MARKDOWN: &str = "Oxide.Markdown";
 pub const PROG_NEW_TAB: &str = "Oxide.NewTab";
@@ -234,11 +236,24 @@ pub fn report() -> String {
     s
 }
 
+/// What another Oxide process hands over.
+pub enum Incoming {
+    File(PathBuf),
+    /// Whatever `Start::parse` reads.
+    Place(String),
+}
 /// Gives files to the most recently used Oxide window. False if none took them.
 pub fn forward(paths: &[PathBuf]) -> bool {
-    let text: String = paths.iter().map(|p| format!("{}\n", p.display())).collect();
+    hand_over(COPY_OPEN, paths.iter().map(|p| format!("{}\n", p.display())).collect())
+}
+/// The same for places. Relative folders are resolved here, where they were typed.
+pub fn forward_places(places: &[String]) -> bool {
+    let full = |p: &String| if Path::new(p).is_dir() { std::path::absolute(p).map_or(p.clone(), |a| a.display().to_string()) } else { p.clone() };
+    hand_over(COPY_PLACES, places.iter().map(|p| full(p) + "\n").collect())
+}
+fn hand_over(tag: usize, text: String) -> bool {
     let u: Vec<u16> = text.encode_utf16().collect();
-    let cds = COPYDATASTRUCT { dwData: COPY_OPEN, cbData: (u.len() * 2) as u32, lpData: u.as_ptr() as _ };
+    let cds = COPYDATASTRUCT { dwData: tag, cbData: (u.len() * 2) as u32, lpData: u.as_ptr() as _ };
     for h in cfg::windows() {
         unsafe {
             let mut pid = 0;
@@ -256,15 +271,20 @@ pub fn forward(paths: &[PathBuf]) -> bool {
     }
     false
 }
-/// Reads the files of a WM_COPYDATA message from `forward`.
-pub fn received(l: LPARAM) -> Option<Vec<PathBuf>> {
+/// Reads a WM_COPYDATA message from `forward` or `forward_places`.
+pub fn received(l: LPARAM) -> Option<Vec<Incoming>> {
     unsafe {
         let c = &*(l.0 as *const COPYDATASTRUCT);
-        if c.dwData != COPY_OPEN || c.lpData.is_null() {
+        if c.lpData.is_null() {
             return None;
         }
+        let read: fn(&str) -> Incoming = match c.dwData {
+            COPY_OPEN => |l| Incoming::File(l.into()),
+            COPY_PLACES => |l| Incoming::Place(l.into()),
+            _ => return None,
+        };
         let u = std::slice::from_raw_parts(c.lpData as *const u16, c.cbData as usize / 2);
-        Some(String::from_utf16_lossy(u).lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect())
+        Some(String::from_utf16_lossy(u).lines().filter(|l| !l.is_empty()).map(read).collect())
     }
 }
 
