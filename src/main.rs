@@ -74,6 +74,7 @@ struct Args {
     register: bool,
     unregister: bool,
     report: bool,
+    embedding: bool,
 }
 impl Args {
     fn read(args: impl Iterator<Item = String>) -> Args {
@@ -93,6 +94,8 @@ impl Args {
                 "--register" => o.register = true,
                 "--unregister" => o.unregister = true,
                 "--assoc-report" => o.report = true,
+                // COM starts Oxide so when Windows has a console for it.
+                "-Embedding" | "/Embedding" => o.embedding = true,
                 "--ghost" => o.ghosts.extend(it.next()),
                 "--terminal" => {
                     let dir = it.next_if(|d| !d.starts_with("--"));
@@ -144,6 +147,7 @@ fn start() -> Result<()> {
                 assoc::register();
             }
             if a.unregister {
+                term::handoff::reg::unregister_this_copy();
                 assoc::unregister();
                 jump::remove();
             }
@@ -152,6 +156,14 @@ fn start() -> Result<()> {
             }
             OleUninitialize();
             return Ok(());
+        }
+        if a.embedding {
+            // A window of its own for the session, which leaves the rest alone.
+            let Some(spec) = term::handoff::first() else {
+                OleUninitialize();
+                return Ok(());
+            };
+            a = Args { embedding: true, new_window: true, terminals: vec![spec], ..Default::default() };
         }
         // Files go to the newest window when the editor opens files in tabs.
         let to_tab = a.tab || settings::is(settings::OPEN, "tab");
@@ -178,7 +190,8 @@ fn start() -> Result<()> {
             session::become_window(a.window.clone());
             back = s.tabs.clone();
             state = s;
-        } else if a.window.is_some() {
+        } else if a.window.is_some() || a.embedding {
+            // The last session waits for a start by the user.
             session::become_window(None);
         } else {
             let last = session::claim(separate);
@@ -257,6 +270,7 @@ fn start() -> Result<()> {
             return Ok(());
         }
         let app = window::App::start(starts, active, &state)?;
+        term::handoff::sync(app.hwnd());
         jump::refresh();
         if let Some(code) = &a.update_failed {
             update::report_failure(app, code);

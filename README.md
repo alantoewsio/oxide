@@ -228,6 +228,29 @@ shell is a new one, so its own variables, functions and aliases are gone.
 colour schemes, from its `defaults.json` (MIT licence, Copyright (c) Microsoft
 Corporation). The icons are drawn by `assets/icon.py`.
 
+### Oxide as the default terminal (experimental)
+
+"Use Oxide as the default terminal" on the Settings tab's Startup page makes
+programs that would open a console window open a tab in the newest Oxide window
+instead, or in a new window if none is open. The page checks whether Windows
+hands consoles to this copy of Oxide; if not, it says who has them and offers
+"Make default". That writes a class under `HKCU\Software\Classes\CLSID` and the
+two values in `HKCU\Console\%%Startup`. Turning the setting off, or
+uninstalling, puts back what was there before.
+
+- Windows Terminal 1.22 or newer must be installed: its console host does the
+  handing over.
+- These tabs don't come back at the next start. If no window is open, the last
+  session waits until you start Oxide while none is.
+- Programs run as administrator, hidden or minimized consoles, and anything
+  that starts `wt.exe` itself don't come to Oxide.
+- Windows' own list of terminals doesn't show Oxide, and saving Windows
+  Terminal's settings can reset the choice. The Startup page then warns again.
+
+`cargo build`, then `cargo run --example handoff_client -- --check`, tests the
+handover without touching these settings. How it works is in
+[docs/research/default-terminal.md](docs/research/default-terminal.md).
+
 ## Task Manager
 
 "Task Manager" in the "+" dropdown opens a copy of Windows' Task Manager as a
@@ -253,7 +276,8 @@ aren't available; "Run as administrator" reopens the tab in an elevated window.
 - State and `oxide.log` are in `%LOCALAPPDATA%\Oxide`.
 
 `OXIDE_DATA_DIR` moves that folder and `OXIDE_THEME=dark|light` overrides the
-theme; both are meant for testing.
+theme; both are meant for testing. `OXIDE_HANDOFF_TEST` keeps the default
+terminal away from the real settings, as the handoff checks do.
 
 What was taken from the real Explorer, and what differs, is in
 [docs/evidence.md](docs/evidence.md).

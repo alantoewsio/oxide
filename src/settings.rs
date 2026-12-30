@@ -44,6 +44,9 @@ pub const SEARCH_MODE: &str = "search.mode";
 pub const SEARCH_ENGINE: &str = "search.engine";
 pub const SEARCH_CUSTOM: &str = "search.custom";
 pub const CHECKED_BUILD: &str = "oxide.checkedbuild";
+/// Oxide as the default terminal, and what was before it.
+pub const DEFAULT_TERMINAL: &str = "terminal.default";
+pub const DEFAULT_TERMINAL_BEFORE: &str = "terminal.default.before";
 pub const BAG: &str = "browse.bag";
 pub const VIEW_MODE: &str = "browse.viewmode";
 
@@ -152,6 +155,8 @@ pub const DEFS: &[Def] = &[
     d("task.columns.services", ""),
     // When the app history was last cleared, not a preference
     d("taskhistory.since", ""),
+    d(DEFAULT_TERMINAL, "0"),
+    d(DEFAULT_TERMINAL_BEFORE, ""),
     d(BAG, "0"),
     d(VIEW_MODE, ""),
     d(CHECKED_BUILD, ""),

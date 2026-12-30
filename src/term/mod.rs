@@ -2,6 +2,7 @@
 //! profiles, colours, keys and behaviour follow Windows Terminal, and the
 //! text is drawn with Direct2D and DirectWrite as Windows Terminal draws it.
 pub mod config;
+pub mod handoff;
 pub mod json;
 pub mod keep;
 pub mod keys;
@@ -59,11 +60,17 @@ pub struct Spec {
     pub title: Option<String>,
     /// What the tab had when it was last open (keep.rs).
     pub keep: Option<String>,
+    /// A console session Windows handed over (handoff/mod.rs).
+    pub adopt: Option<u32>,
 }
 impl Spec {
+    /// Neither saved with the session nor started again.
+    fn one_off(&self) -> bool {
+        self.command.is_some() || self.adopt.is_some()
+    }
     pub const PREFIX: &'static str = "oxide:terminal";
     pub fn session(&self) -> Option<String> {
-        if self.command.is_some() {
+        if self.one_off() {
             return None;
         }
         let keep = self.keep.as_ref().map(|k| format!("#{k}")).unwrap_or_default();
@@ -314,7 +321,7 @@ impl Terminal {
             SetTimer(Some(hwnd), T_KEEP, 2000, None);
         }
         if let Err(e) = t.spawn() {
-            t.feed(&format!("\x1b[0m[error {:#010x} when launching `{}']\r\n{}\r\n", e.raw_os_error().unwrap_or(0), t.command(), e));
+            t.feed(&if t.spec.adopt.is_some() { "[this console has ended]\r\n".to_string() } else { format!("\x1b[0m[error {:#010x} when launching `{}']\r\n{}\r\n", e.raw_os_error().unwrap_or(0), t.command(), e) });
             t.exited.set(true);
         }
         Ok(t)
@@ -338,7 +345,33 @@ impl Terminal {
         self.spec.command.clone().unwrap_or_else(|| self.profile.borrow().commandline())
     }
 
+    /// Shows a session that is already there instead of a new one.
+    fn adopt(&self, id: u32) -> std::io::Result<()> {
+        let s = handoff::take(id).ok_or(std::io::ErrorKind::NotFound)?;
+        let (cols, lines) = self.grid.get();
+        // Closing the tab asks first while its program runs.
+        self.pid.set(s.pid());
+        if handoff::test() {
+            crate::session::log(&format!("handoff: session {id} in tab {} window {} grid {cols}x{lines}", self.tab, self.hwnd().0 as usize));
+        }
+        let el = EventLoop::new(self.term.clone(), self.proxy.clone(), s.attach(self.window_size(), self.app.hwnd())?, true, false)?;
+        *self.tx.borrow_mut() = Some(el.channel());
+        el.spawn();
+        Ok(())
+    }
+    /// What the tab showed when its session ended, for the test.
+    fn record_end(&self, id: u32, code: Option<i32>) {
+        let t = self.term.lock();
+        let from = Point::new(Line(-(t.grid().history_size() as i32)), Column(0));
+        let text = t.bounds_to_string(from, Point::new(Line(t.screen_lines() as i32 - 1), Column(t.columns() - 1)));
+        let _ = std::fs::write(crate::shell::data_dir().join(format!("handoff-{id}.txt")), text);
+        crate::session::log(&format!("handoff: session {id} ended with {code:?}"));
+    }
+
     fn spawn(&self) -> std::io::Result<()> {
+        if let Some(id) = self.spec.adopt {
+            return self.adopt(id);
+        }
         let p = self.profile.borrow().clone();
         let mut cmd = self.command();
         let mut dir = self.dir.borrow().clone().or_else(|| p.starting_directory());
@@ -396,7 +429,7 @@ impl Terminal {
     }
     /// How the tab opens again: with the folder the shell is in now.
     pub fn spec_now(&self) -> Spec {
-        if self.spec.command.is_some() {
+        if self.spec.one_off() {
             return self.spec.clone();
         }
         let told = self.told.lock().unwrap().dir.clone();
@@ -406,12 +439,12 @@ impl Terminal {
             *self.dir.borrow_mut() = seen;
         }
         let guid = self.profile.borrow().guid.clone();
-        Spec { profile: Some(guid).filter(|g| !g.is_empty()).or(self.spec.profile.clone()), dir: self.dir.borrow().clone(), keep: self.keep.borrow().clone(), title: self.spec.title.clone(), command: None }
+        Spec { profile: Some(guid).filter(|g| !g.is_empty()).or(self.spec.profile.clone()), dir: self.dir.borrow().clone(), keep: self.keep.borrow().clone(), title: self.spec.title.clone(), command: None, adopt: None }
     }
     /// Saves the text and the changed variables for the next start.
     pub fn keep(&self) {
         // After `end` it was saved already.
-        if self.spec.command.is_some() || self.ended() {
+        if self.spec.one_off() || self.ended() {
             return;
         }
         if !crate::settings::on(crate::settings::TERM_KEEP) {
@@ -440,7 +473,7 @@ impl Terminal {
     }
     /// Every two seconds; a crash loses at most the last ten.
     fn keep_soon(&self) {
-        if self.pid.get() == 0 || self.spec.command.is_some() {
+        if self.pid.get() == 0 || self.spec.one_off() {
             return;
         }
         if self.base.borrow().is_none() && self.shell.get() == run::Shell::Cmd && self.programs().is_empty() {
@@ -722,6 +755,9 @@ impl Terminal {
             return;
         }
         self.tx.borrow_mut().take();
+        if let Some(id) = self.spec.adopt.filter(|_| handoff::test()) {
+            self.record_end(id, code);
+        }
         let close = match self.profile.borrow().close_on_exit() {
             "always" => true,
             "never" => false,
@@ -732,8 +768,9 @@ impl Terminal {
             return;
         }
         let c = code.unwrap_or(0);
+        let again = if self.spec.adopt.is_some() { "" } else { ", or press Enter to restart" };
         self.feed(&format!(
-            "\x1b[0m\r\n[process exited with code {c} ({:#010x})]\r\nYou can now close this terminal with Ctrl+D, or press Enter to restart.\r\n",
+            "\x1b[0m\r\n[process exited with code {c} ({:#010x})]\r\nYou can now close this terminal with Ctrl+D{again}.\r\n",
             c as u32
         ));
         self.app.tab_changed(self.tab);
@@ -778,7 +815,7 @@ impl Terminal {
     fn key_down(&self, key: u16) -> bool {
         let m = Terminal::mods();
         if self.exited.get() && self.tx.borrow().is_none() && self.spec.command.is_none() {
-            if key == keys::vk::RETURN && !m.ctrl && !m.alt {
+            if self.spec.adopt.is_none() && key == keys::vk::RETURN && !m.ctrl && !m.alt {
                 self.skip_char.set(true);
                 self.feed("\r\n");
                 if self.spawn().is_err() {
@@ -1361,6 +1398,8 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                 }
             }
             WM_SYSKEYUP => {}
+            // The checks post characters without a scan code.
+            WM_CHAR if handoff::real_key(l) => {}
             WM_CHAR => t.char_in(w.0 as u16, false),
             WM_SYSCHAR => t.char_in(w.0 as u16, true),
             WM_LBUTTONDOWN => t.mouse_down(x, y),
