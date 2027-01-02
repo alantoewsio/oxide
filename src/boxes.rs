@@ -430,6 +430,13 @@ impl Boxes {
                     self.hover(Some(point(l)));
                     return Some(LRESULT(0));
                 }
+                // After a drag Windows highlights what the mouse is on now, before it moves again.
+                WM_LBUTTONUP | WM_RBUTTONUP if w.0 & (MK_LBUTTON.0 | MK_RBUTTON.0 | MK_MBUTTON.0) as usize == 0 => {
+                    let (p, mut area) = (point(l), RECT::default());
+                    let _ = GetClientRect(self.h, &mut area);
+                    self.dragging.set(false);
+                    self.hover(has(&area, p).then_some(p));
+                }
                 WM_CAPTURECHANGED => self.held.set(false),
                 _ => {}
             }
@@ -452,7 +459,7 @@ impl Boxes {
         let view = self.mode()?;
         let known = self.root.borrow().clone();
         let root = known.or_else(|| root_of(self.h))?;
-        *self.root.borrow_mut() = Some(root.clone());
+        self.root.replace(Some(root.clone()));
         let mut origin = [POINT::default()];
         unsafe {
             MapWindowPoints(Some(self.h), None, &mut origin);
@@ -464,12 +471,18 @@ impl Boxes {
     /// thread. None if they don't say. Only the selected items and the one under the mouse
     /// are asked: with 580 items in view, that takes half the time of asking all.
     fn read(&self) -> Option<Seen> {
-        let now = self.now()?;
+        let seen = self.now().and_then(|now| self.ask(now));
+        if seen.is_none() {
+            // Perhaps the view has another root object by now.
+            self.root.replace(None);
+        }
+        seen
+    }
+    fn ask(&self, now: Now) -> Option<Seen> {
         let (mut area, mut first) = (RECT::default(), vec![]);
-        let selected = unsafe {
+        unsafe {
             let _ = GetClientRect(self.h, &mut area);
-            self.view.ItemCount(SVGIO_SELECTION).unwrap_or(-1) != 0
-        };
+        }
         let is_headers = |a: &&IAccessible| role(a) == ROLE_SYSTEM_LIST;
         let e: IEnumVARIANT = now.root.cast().ok()?;
         unsafe {
@@ -481,13 +494,14 @@ impl Boxes {
             more = next(&e, 64, &mut first);
         }
         if first.is_empty() {
-            *self.root.borrow_mut() = None;
             return None;
         }
         let mut seen = Seen { top: first.iter().find(is_headers).and_then(|a| place(a, now.origin)).map_or(0, |r| r.bottom), ..Seen::default() };
         // A folded group still has its items, at places they once had.
         let grouped = first.iter().any(|a| role(a) == ROLE_SYSTEM_GROUPING);
-        let chosen = if selected { selection(&now.root)? } else { vec![] };
+        // Don't ask the view how many are selected: after scrolling with some of 10,000
+        // selected, its first answer takes 9 ms.
+        let chosen = selection(&now.root)?;
         // By role: headings of groups can be selected too.
         let chosen = chosen.into_iter().filter(|a| role(a) == ROLE_SYSTEM_LISTITEM && (!grouped || is_shown(state(a))));
         let mut items: Vec<Item> = chosen.filter_map(|a| self.item(&now, a, area)).collect();
@@ -498,7 +512,8 @@ impl Boxes {
         items.extend(hot.filter(|i| !rules.items().contains(&i.key)));
         seen.boxes = items.iter().map(|i| (i.spot, rules.check_box(&i.key, hot_key == Some(i.key)))).collect();
         first.extend(items.into_iter().map(|i| i.acc));
-        *self.kept.borrow_mut() = first;
+        // `replace`: the old ones are let go when no longer borrowed, whatever that sets off.
+        self.kept.replace(first);
         Some(seen)
     }
     fn item(&self, now: &Now, acc: IAccessible, area: RECT) -> Option<Item> {
@@ -552,12 +567,16 @@ impl Boxes {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(self.h, &mut ps);
             let up = ps.rcPaint;
+            if !dc.is_invalid() && IsRectEmpty(&up).as_bool() {
+                // Only a part off the screen was to be painted.
+                let _ = EndPaint(self.h, &ps);
+                SHARED.with(|s| *s.pic.borrow_mut() = Some(pic));
+                return Some(LRESULT(0));
+            }
             let mut boxes = vec![];
             let mut done = !dc.is_invalid() && self.draw_view(&pic, up);
             if done {
-                // Nothing selected and no mouse: no boxes, without asking.
-                let seen = if self.mouse.get().is_none() && self.view.ItemCount(SVGIO_SELECTION).is_ok_and(|n| n == 0) { None } else { self.read() };
-                if let Some(s) = seen {
+                if let Some(s) = self.read() {
                     boxes = s.boxes;
                     add_boxes(&pic, &boxes, RECT { top: up.top.max(s.top), ..up }, self.dragging.get());
                     area.top = s.top;
@@ -573,6 +592,12 @@ impl Boxes {
                 return None;
             }
             self.empty.set(boxes.iter().find(|b| b.1 == CheckBox::Empty).map(|b| b.0));
+            // What is off the screen can't be painted, so nothing there is noted as shown.
+            let dc = GetDC(Some(self.h));
+            let mut on_screen = RECT::default();
+            GetClipBox(dc, &mut on_screen);
+            ReleaseDC(Some(self.h), dc);
+            let area = cut(area, on_screen).unwrap_or_default();
             self.catch_up(boxes.into_iter().filter_map(|(s, c)| Some((cut(s.at, area)?, c))).collect(), up);
             Some(LRESULT(0))
         }

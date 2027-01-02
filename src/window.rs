@@ -236,6 +236,8 @@ pub struct App {
     pub bypass_menu: Cell<bool>,
     /// The navigation pane may still highlight the previous folder.
     tree_stale: Cell<bool>,
+    /// `tab::hides`, as the folder views were last filled by.
+    hides: Cell<(bool, bool)>,
     closing: Cell<bool>,
     /// The tab that was in front before the update tab.
     before_update: Cell<u32>,
@@ -303,6 +305,7 @@ impl App {
             saved_placement: Cell::new(None),
             bypass_menu: Cell::new(false),
             tree_stale: Cell::new(false),
+            hides: Cell::new(crate::tab::hides()),
             closing: Cell::new(false),
             before_update: Cell::new(0),
             asked_once: Cell::new(false),
@@ -2476,9 +2479,14 @@ impl App {
                 p.refresh();
             }
         }
+        let hides = crate::tab::hides();
+        let refill = self.hides.replace(hides) != hides;
         for t in self.tabs.borrow().iter().filter(|t| t.is_folder()) {
             t.apply_flags();
-            t.view_command(cmd::REFRESH);
+            // Only when other files are to be shown, as it clears the selection.
+            if refill {
+                t.view_command(cmd::REFRESH);
+            }
         }
         if let Some(p) = self.taskman_tab().and_then(|t| t.taskman()) {
             p.settings_changed();

@@ -594,9 +594,8 @@ impl ICommDlgBrowser_Impl for Host_Impl {
     }
     /// Hidden and protected files, by Oxide's File browsing settings only.
     fn IncludeObject(&self, v: Ref<IShellView>, child: *const ITEMIDLIST) -> Result<()> {
-        let show_hidden = cfg::is("view.hidden", "show");
-        let show_protected = show_hidden && !cfg::on("view.hideprotected");
-        if show_protected || child.is_null() {
+        let (hide_hidden, hide_protected) = hides();
+        if !hide_protected || child.is_null() {
             return Ok(());
         }
         let Some(v) = v.as_ref() else { return Ok(()) };
@@ -613,7 +612,7 @@ impl ICommDlgBrowser_Impl for Host_Impl {
                 let _ = folder.GetAttributesOf(&list, &mut a);
                 (a & windows::Win32::System::SystemServices::SFGAO_HIDDEN.0 != 0, false)
             };
-            let drop = if show_hidden { hidden && system } else { hidden };
+            let drop = if hide_hidden { hidden } else { hidden && system };
             if drop { Err(S_FALSE_ERR.into()) } else { Ok(()) }
         }
     }
@@ -665,6 +664,12 @@ impl IExplorerBrowserEvents_Impl for Host_Impl {
         self.app.navigation_failed(self.id);
         Ok(())
     }
+}
+
+/// Does Oxide leave out hidden files, and protected ones? By its File browsing settings.
+pub fn hides() -> (bool, bool) {
+    let hidden = !cfg::is("view.hidden", "show");
+    (hidden, hidden || cfg::on("view.hideprotected"))
 }
 
 #[cfg(test)]

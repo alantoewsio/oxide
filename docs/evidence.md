@@ -113,25 +113,31 @@ the accessibility tree and screenshots of a running Explorer window.
   folds; that is lost, the last picture comes at once.
 - Without places, memory or a drawing, Windows paints the view itself. Each was
   forced to fail: the window then equals one without boxes, pixel for pixel.
-- Nothing selected and no mouse: items are not asked. Median repaint in ms,
-  10,000 items all selected, without -> with boxes; with none selected the
-  difference is within the noise, about 0.5 ms:
+- Against Oxide before this work (commit 9f11d88), 10,000 items, in turns on the
+  same PC: median ms from the action to the end of its last paint.
 
-  | | 1300 x 850 | 2500 x 1350 |
-  | --- | --- | --- |
-  | Extra large icons | 2.2 -> 2.2 | 6.3 -> 7.0 |
-  | Large icons | 4.3 -> 4.5 | 14.7 -> 16.2 |
-  | Medium icons | 9.0 -> 9.6 | 28.5 -> 31.9 |
-  | Small icons | 3.4 -> 3.6 | 12.2 -> 13.6 |
-  | List | 7.0 -> 7.4 | 24.8 -> 26.6 |
-  | Details | 3.1 -> 3.1 | 5.7 -> 5.8 |
-  | Tiles | 2.5 -> 2.7 | 13.2 -> 14.6 |
-  | Content | 2.3 -> 2.5 | 5.6 -> 5.9 |
+  | | Wheel step | Hover | Select all | Clear |
+  | --- | --- | --- | --- | --- |
+  | 1300 x 850, all selected (some for Select all) | | | | |
+  | Extra large icons | 8.1 -> 9.1 | 0.3 -> 0.5 | 13.5 -> 13.3 | 4.7 -> 5.2 |
+  | Large icons | 18.9 -> 21.0 | 1.0 -> 1.7 | 16.6 -> 18.1 | 8.3 -> 8.3 |
+  | Small icons | 11.4 -> 11.9 | 0.8 -> 1.5 | 15.1 -> 15.7 | 7.4 -> 7.3 |
+  | List | 16.1 -> 17.4 | 0.9 -> 1.9 | 22.3 -> 21.8 | 13.9 -> 14.4 |
+  | Details | 8.5 -> 8.4 | 0.9 -> 1.4 | 15.3 -> 14.2 | 6.6 -> 6.5 |
+  | Tiles | 11.6 -> 11.4 | 0.9 -> 1.3 | 15.9 -> 16.7 | 6.8 -> 6.7 |
+  | 2500 x 1350, all selected (some for Select all) | | | | |
+  | Large icons | 47.2 -> 50.2 | 1.1 -> 2.0 | 33.7 -> 34.1 | 24.1 -> 23.7 |
+  | Medium icons | 66.1 -> 59.6 | 1.0 -> 2.7 | 57.1 -> 55.5 | 43.3 -> 43.7 |
+  | List | 47.8 -> 44.5 | 0.9 -> 3.2 | 53.2 -> 49.8 | 40.9 -> 37.2 |
 
-  Until #20 the boxes were added in a copy of the whole picture, and List at
-  2500 x 1350, 580 items, took 23 -> 29 ms. Now only the columns that boxes
-  stand in are copied there and back. Times vary with what else the PC does: a
-  second run had +3.0 ms for both List and Medium icons at 2500 x 1350.
+  Times vary by some ms between runs. Changing to Large icons at 2500 x 1350:
+  132.6 -> 136.1 ms. Content and, at 1300 x 850, Medium icons: a wheel step
+  within 2 ms.
+- The view is not asked how many items are selected (`ItemCount`): with every
+  third of 10,000 selected, the first answer after scrolling took 9 ms, in each
+  paint. `accSelection` tells it in microseconds.
+- A part of the list off the screen can't be painted. Boxes there are not noted
+  as shown, or the next change would paint all of the list a second time.
 - A box under a resting mouse was missing once in the prototype. Likely cause:
   the view moves items while it draws, so the box belongs outside the painted
   part. That is painted again now (`left_wrong`); the fault did not come back
@@ -142,10 +148,38 @@ the accessibility tree and screenshots of a running Explorer window.
   on leaving the folder, and the switch in Settings showed none. Both flags are
   cleared on every navigation, so Explorer's option could show them in an open
   view until then at most. That is from the code; the option was not changed.
-- Not checked: a display scale other than 100% (only simulated: box size and
-  place), a list scrolled to the side in the views with the box in the corner,
-  a real mouse, pen or finger (messages were posted), a screen reader
-  (the UI Automation tree is the same with and without boxes).
+- Once a drag ends, Windows highlights the item under the mouse before it moves
+  again; the release tells `boxes.rs` the place, so the empty box comes with it.
+
+### The check of highlights and check boxes before release
+
+On an invisible desktop of its own, with posted messages, in all eight views and
+in light and dark (Windows itself in dark mode). Pictures of the window were
+compared with Windows' own selection colours, and each reading of the selected
+items with the state of every item.
+
+- Scrolling (wheel, scroll bar, keys), sorting, grouping, folding, resizing and
+  changes by another program, 10,000 items: 52,901 frames, 1,258,703 boxes, none
+  wrong. With single-click opening, fewer scenes: 2,767 frames, none wrong.
+  Every view changed to every other one: 908 frames, none wrong.
+- Also passed: clicks on boxes, rename in place, navigating, tabs, search results,
+  drag-select, files dragged in, panes switched on and off and dragged wider,
+  columns set to other widths, minimized, maximized, two windows, a window partly off
+  the screen, a list scrolled to the side.
+- A change of theme, or of any other setting, used to clear the selection (also
+  before this work): Oxide refreshed every folder. It now does so only when hidden
+  or protected files are to show or to go.
+- 50,000 repaints and 120 navigations: memory and handles do not grow. A view
+  destroyed while it paints does no harm. Destroying and making a view anew inside
+  one of its own messages crashes Oxide, without the boxes too; Oxide does
+  not do that.
+- 125, 150 and 200%: simulated by telling the process so. Box size, place and
+  clicks were right. All monitors here are at 100%.
+- Not checked: a real second display scale or moving between two, a real mouse,
+  pen or finger, a screen reader (the UI Automation tree is the same with and
+  without boxes), Windows in light mode with its own colours, high contrast,
+  languages written from right to left (they get no boxes), dropping what was
+  dragged out of the list (the drag starts and can be given up).
 
 ## Known differences from Explorer
 
@@ -156,6 +190,13 @@ the accessibility tree and screenshots of a running Explorer window.
 - "Open in new window" from the classic menu opens Explorer, not Oxide.
 - The navigation pane highlights only the exact folder, not the drive it is on.
 - Oxide does not register itself as the default handler for folders.
+- Every item has a check box, which shows while it is hovered or selected. In
+  Details and List it takes the place of the icon.
+- The list does not slide on Page Up, Page Down and when a group folds.
+- During a drag-selection the check boxes are not tinted.
+- Resting the mouse on a check box selects nothing with single-click opening.
+- When another program deletes a file, the open folder loses its selection. The
+  hosted view does this without the check boxes too; Explorer was not compared.
 
 ## The editor and settings page
 
