@@ -236,6 +236,8 @@ pub struct App {
     pub bypass_menu: Cell<bool>,
     /// The navigation pane may still highlight the previous folder.
     tree_stale: Cell<bool>,
+    /// `tab::hides`, as the folder views were last filled by.
+    hides: Cell<crate::tab::Hides>,
     closing: Cell<bool>,
     /// The tab that was in front before the update tab.
     before_update: Cell<u32>,
@@ -303,6 +305,7 @@ impl App {
             saved_placement: Cell::new(None),
             bypass_menu: Cell::new(false),
             tree_stale: Cell::new(false),
+            hides: Cell::new(crate::tab::hides()),
             closing: Cell::new(false),
             before_update: Cell::new(0),
             asked_once: Cell::new(false),
@@ -779,7 +782,6 @@ impl App {
             t.view.set(view);
             t.apply_flags();
         }
-        crate::tab::view_theme(&self.theme.get(), view);
         unsafe {
             let _ = SetWindowSubclass(view, Some(view_proc), 1, id as usize);
         }
@@ -796,6 +798,9 @@ impl App {
         };
         t.history.borrow_mut().arrive(p.clone(), |a, b| a.same(b));
         *t.place.borrow_mut() = p;
+        // Again, should the folder's saved view have come after `view_created`; before
+        // the selection, which a change of flags could disturb.
+        t.apply_flags();
         if id == self.active.get() {
             self.tree_stale.set(true);
             // A new navigation pane fills itself a little later.
@@ -1843,20 +1848,17 @@ impl App {
                     self.travel(if m.wParam.0 >> 16 == 1 { -1 } else { 1 });
                     return true;
                 }
-                // Middle click on a folder opens it in a background tab. The
-                // view only knows about selection, so select it first.
+                // Middle click on a folder opens it in a background tab. The view must
+                // not see the press: it would open the folder in this tab at once. It
+                // only knows about selection, so select first what is under the mouse.
+                WM_MBUTTONDOWN | WM_MBUTTONDBLCLK if class == "DirectUIHWND" && self.in_view(m.hwnd) => return true,
                 WM_MBUTTONUP if class == "DirectUIHWND" && self.in_view(m.hwnd) => {
-                    let mk = WPARAM(1);
-                    SendMessageW(m.hwnd, WM_LBUTTONDOWN, Some(mk), Some(m.lParam));
-                    SendMessageW(m.hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(m.lParam));
-                    if let Some(t) = self.current() {
-                        for i in t.selected(8) {
-                            if context::is_folder(&i)
-                                && let Some(p) = Pidl::of(&i)
-                            {
-                                self.open_tab(p, false);
-                            }
-                        }
+                    if crate::boxes::select_only(m.hwnd, m.lParam)
+                        && let Some(i) = self.current().and_then(|t| t.selected(1).pop())
+                        && context::is_folder(&i)
+                        && let Some(p) = Pidl::of(&i)
+                    {
+                        self.open_tab(p, false);
                     }
                     return true;
                 }
@@ -2198,8 +2200,9 @@ impl App {
             t.apply_window(self.hwnd());
             self.control_theme();
             self.extracts.repaint();
+            let views: Vec<HWND> = self.tabs.borrow().iter().filter(|t| t.is_folder()).filter_map(|t| t.window()).collect();
+            t.recolour_views(&views);
             for tab in self.tabs.borrow().iter() {
-                t.apply_control(tab.view.get());
                 if let Some(p) = tab.page() {
                     p.theme_changed();
                 }
@@ -2473,9 +2476,14 @@ impl App {
                 p.refresh();
             }
         }
+        let hides = crate::tab::hides();
+        let refill = self.hides.replace(hides) != hides;
         for t in self.tabs.borrow().iter().filter(|t| t.is_folder()) {
             t.apply_flags();
-            t.view_command(cmd::REFRESH);
+            // Only when other files are to be shown, as it clears the selection.
+            if refill {
+                t.view_command(cmd::REFRESH);
+            }
         }
         if let Some(p) = self.taskman_tab().and_then(|t| t.taskman()) {
             p.settings_changed();
@@ -2844,7 +2852,8 @@ pub fn elements() -> Vec<uia::El> {
         .collect()
 }
 
-/// Sits in front of the hosted file view to replace its context menu.
+/// Sits in front of the hosted file view to replace its context menu, and to keep its
+/// options Oxide's.
 unsafe extern "system" fn view_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, _: usize, id: usize) -> LRESULT {
     unsafe {
         if m == WM_CONTEXTMENU
@@ -2858,7 +2867,15 @@ unsafe extern "system" fn view_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, _: us
         if m == WM_NCDESTROY {
             let _ = RemoveWindowSubclass(h, Some(view_proc), 1);
         }
-        DefSubclassProc(h, m, w, l)
+        let r = DefSubclassProc(h, m, w, l);
+        // After a refresh and an announced change of settings the view goes by Explorer's
+        // own options again, such as Windows' check boxes.
+        if (m == WM_SETTINGCHANGE || m == WM_COMMAND && w.0 & 0xffff == cmd::REFRESH)
+            && let Some(t) = app().and_then(|a| a.tab(id as u32))
+        {
+            t.apply_flags();
+        }
+        r
     }
 }
 
@@ -2947,8 +2964,9 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
             WM_SETFOCUS => {
                 a.focus_soon();
             }
-            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
                 a.theme_changed();
+                crate::boxes::recolour();
                 return None;
             }
             WM_MOUSEMOVE => {

@@ -7,7 +7,6 @@ use crate::shell::*;
 use crate::taskman;
 use crate::term::page::{Page, Pg};
 use crate::term::{Spec as TermSpec, Terminal};
-use crate::theme::Theme;
 use crate::update;
 use crate::window::{App, ICON_FILES, ICON_NOTE, ICON_SETTINGS, ICON_TASKMAN, ICON_TERMINAL, own_icon};
 use std::cell::{Cell, RefCell};
@@ -455,19 +454,16 @@ impl Tab {
         }
     }
 
-    /// Single-click opening and check boxes, from Oxide's File browsing settings.
+    /// Single-click opening, from Oxide's File browsing settings. Windows' own
+    /// check boxes are always off, also where a folder's saved view had them on.
     pub fn apply_flags(&self) {
         if let Some(v) = self.folder_view() {
-            let mut on = 0;
-            if cfg::is("browse.click", "single") {
-                on |= FWF_SINGLECLICKACTIVATE.0;
-            }
-            if cfg::on("view.checkboxes") {
-                on |= FWF_CHECKSELECT.0;
-            }
-            let mask = (FWF_SINGLECLICKACTIVATE.0 | FWF_CHECKSELECT.0) as u32;
+            let on = if cfg::is("browse.click", "single") { FWF_SINGLECLICKACTIVATE.0 } else { 0 };
+            let mask = (FWF_SINGLECLICKACTIVATE.0 | FWF_CHECKSELECT.0 | FWF_AUTOCHECKSELECT.0) as u32;
             unsafe {
-                let _ = v.SetCurrentFolderFlags(mask, on as u32);
+                if !v.GetCurrentFolderFlags().is_ok_and(|now| now & mask == on as u32) {
+                    let _ = v.SetCurrentFolderFlags(mask, on as u32);
+                }
             }
         }
     }
@@ -600,9 +596,8 @@ impl ICommDlgBrowser_Impl for Host_Impl {
     }
     /// Hidden and protected files, by Oxide's File browsing settings only.
     fn IncludeObject(&self, v: Ref<IShellView>, child: *const ITEMIDLIST) -> Result<()> {
-        let show_hidden = cfg::is("view.hidden", "show");
-        let show_protected = show_hidden && !cfg::on("view.hideprotected");
-        if show_protected || child.is_null() {
+        let hides = hides();
+        if !hides.protected || child.is_null() {
             return Ok(());
         }
         let Some(v) = v.as_ref() else { return Ok(()) };
@@ -619,7 +614,7 @@ impl ICommDlgBrowser_Impl for Host_Impl {
                 let _ = folder.GetAttributesOf(&list, &mut a);
                 (a & windows::Win32::System::SystemServices::SFGAO_HIDDEN.0 != 0, false)
             };
-            let drop = if show_hidden { hidden && system } else { hidden };
+            let drop = if hides.hidden { hidden } else { hidden && system };
             if drop { Err(S_FALSE_ERR.into()) } else { Ok(()) }
         }
     }
@@ -657,6 +652,7 @@ impl IExplorerBrowserEvents_Impl for Host_Impl {
             && let Ok(h) = unsafe { v.GetWindow() }
         {
             self.app.view_created(self.id, h);
+            crate::boxes::attach(v, h);
         }
         Ok(())
     }
@@ -672,10 +668,17 @@ impl IExplorerBrowserEvents_Impl for Host_Impl {
     }
 }
 
-pub fn view_theme(theme: &Theme, view: HWND) {
-    if theme.dark {
-        theme.apply_control(view);
-    }
+/// The files that Oxide leaves out.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Hides {
+    hidden: bool,
+    /// Protected operating system files. Hidden too, so never shown while those are not.
+    protected: bool,
+}
+/// By the File browsing settings.
+pub fn hides() -> Hides {
+    let hidden = !cfg::is("view.hidden", "show");
+    Hides { hidden, protected: hidden || cfg::on("view.hideprotected") }
 }
 
 #[cfg(test)]

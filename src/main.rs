@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assoc;
+mod boxes;
 mod context;
 mod dnd;
 mod doc;
@@ -13,6 +14,7 @@ mod leave;
 mod menu;
 mod prefs;
 mod search;
+mod selection;
 mod session;
 mod settings;
 mod shell;

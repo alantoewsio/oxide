@@ -1,11 +1,12 @@
 //! Light/dark colours. The light values were sampled from Windows 11's
 //! Explorer (see docs/evidence.md).
 use crate::gfx::C;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Controls::SetWindowTheme;
+use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE, WM_THEMECHANGED};
 use windows::core::*;
 
 #[derive(Clone, Copy)]
@@ -114,6 +115,37 @@ impl Theme {
     pub fn apply_control(&self, h: HWND) {
         unsafe {
             let _ = SetWindowTheme(h, if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, None);
+        }
+    }
+    /// Recolours the hosted folder views after a theme change. A new view takes
+    /// its colours from the process's theme (`apply_process`) but keeps them, so
+    /// each of its windows is told whether it may be dark (ordinal 133) and then
+    /// what Windows sends after a theme change. The views share colours, so all
+    /// of them take each step together: one still in the old theme would hand its
+    /// colours to the others. Never use `apply_control` on the file list: under
+    /// any theme name it draws no hover or selection (docs/evidence.md).
+    pub fn recolour_views(&self, views: &[HWND]) {
+        unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
+            unsafe { &mut *(l.0 as *mut Vec<HWND>) }.push(h);
+            true.into()
+        }
+        let mut all = views.to_vec();
+        unsafe {
+            for v in views {
+                let _ = EnumChildWindows(Some(*v), Some(add), LPARAM(&mut all as *mut _ as isize));
+            }
+            if let Ok(ux) = LoadLibraryW(w!("uxtheme.dll"))
+                && let Some(f) = GetProcAddress(ux, PCSTR(133 as _))
+            {
+                let allow: extern "system" fn(HWND, bool) -> bool = std::mem::transmute(f);
+                all.iter().for_each(|h| _ = allow(*h, self.dark));
+            }
+            let what = LPARAM(w!("ImmersiveColorSet").0 as isize);
+            for (m, l) in [(WM_SETTINGCHANGE, what), (WM_THEMECHANGED, LPARAM(0))] {
+                for h in &all {
+                    SendMessageTimeoutW(*h, m, WPARAM(0), l, SMTO_ABORTIFHUNG, 1000, None);
+                }
+            }
         }
     }
 }
