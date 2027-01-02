@@ -164,7 +164,7 @@ items with the state of every item.
   Every view changed to every other one: 908 frames, none wrong.
 - Also passed: clicks on boxes, rename in place, navigating, tabs, search results,
   drag-select, files dragged in, panes switched on and off and dragged wider,
-  columns dragged wider, minimized, maximized, two windows, a window partly off
+  columns set to other widths, minimized, maximized, two windows, a window partly off
   the screen, a list scrolled to the side.
 - A change of theme, or of any other setting, used to clear the selection (also
   before this work): Oxide refreshed every folder. It now does so only when hidden
