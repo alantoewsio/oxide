@@ -87,7 +87,7 @@ the accessibility tree and screenshots of a running Explorer window.
 
 - `IFolderView::GetItemPosition` does not say where items are (`E_NOTIMPL`). The
   `DirectUIHWND` puts pixels on its window only in `WM_PAINT`, with one copy from
-  memory. So `boxes.rs` takes that message, has the view draw into memory
+  memory. So `boxes/mod.rs` takes that message, has the view draw into memory
   (`WM_PRINTCLIENT`), adds the boxes and copies once: no frame lacks them.
 - Where items are comes from the view's accessible objects, found by role, as
   group headings can be selected too. The object from `WM_GETOBJECT` itself:
@@ -114,25 +114,35 @@ the accessibility tree and screenshots of a running Explorer window.
 - Without places, memory or a drawing, Windows paints the view itself. Each was
   forced to fail: the window then equals one without boxes, pixel for pixel.
 - Against Oxide before this work (commit 9f11d88), 10,000 items, in turns on the
-  same PC: median ms from the action to the end of its last paint.
+  same PC: median ms from the action to the end of its last paint. A wheel step
+  with nothing, every third item and all selected; hover, clear and the change
+  to the view from another one with all selected; select all from every third.
 
-  | | Wheel step | Hover | Select all | Clear |
-  | --- | --- | --- | --- | --- |
-  | 1300 x 850, all selected (some for Select all) | | | | |
-  | Extra large icons | 8.1 -> 9.1 | 0.3 -> 0.5 | 13.5 -> 13.3 | 4.7 -> 5.2 |
-  | Large icons | 18.9 -> 21.0 | 1.0 -> 1.7 | 16.6 -> 18.1 | 8.3 -> 8.3 |
-  | Small icons | 11.4 -> 11.9 | 0.8 -> 1.5 | 15.1 -> 15.7 | 7.4 -> 7.3 |
-  | List | 16.1 -> 17.4 | 0.9 -> 1.9 | 22.3 -> 21.8 | 13.9 -> 14.4 |
-  | Details | 8.5 -> 8.4 | 0.9 -> 1.4 | 15.3 -> 14.2 | 6.6 -> 6.5 |
-  | Tiles | 11.6 -> 11.4 | 0.9 -> 1.3 | 15.9 -> 16.7 | 6.8 -> 6.7 |
-  | 2500 x 1350, all selected (some for Select all) | | | | |
-  | Large icons | 47.2 -> 50.2 | 1.1 -> 2.0 | 33.7 -> 34.1 | 24.1 -> 23.7 |
-  | Medium icons | 66.1 -> 59.6 | 1.0 -> 2.7 | 57.1 -> 55.5 | 43.3 -> 43.7 |
-  | List | 47.8 -> 44.5 | 0.9 -> 3.2 | 53.2 -> 49.8 | 40.9 -> 37.2 |
+  | | Wheel, none | Wheel, some | Wheel, all | Hover | Select all | Clear | Change to it |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 1300 x 850 | | | | | | | |
+  | Extra large icons | 36.2 -> 25.7 | 7.0 -> 8.2 | 7.5 -> 9.5 | 0.9 -> 1.2 | 11.9 -> 13.9 | 4.7 -> 5.5 | 54.0 -> 56.5 |
+  | Large icons | 29.6 -> 29.1 | 19.4 -> 19.5 | 20.4 -> 20.2 | 1.0 -> 1.4 | 17.7 -> 16.5 | 7.5 -> 8.2 | 74.0 -> 74.2 |
+  | Medium icons | 39.4 -> 35.0 | 23.4 -> 23.2 | 24.0 -> 24.7 | 1.0 -> 1.7 | 23.2 -> 24.0 | 14.7 -> 14.2 | 97.9 -> 94.7 |
+  | Small icons | 10.8 -> 12.2 | 10.8 -> 10.4 | 10.9 -> 11.2 | 0.9 -> 1.5 | 15.7 -> 15.4 | 7.1 -> 7.1 | 75.2 -> 77.7 |
+  | List | 47.5 -> 44.8 | 16.4 -> 16.3 | 17.8 -> 18.7 | 1.0 -> 1.8 | 23.6 -> 23.3 | 14.1 -> 14.0 | 105.5 -> 106.3 |
+  | Details | 9.0 -> 10.0 | 8.9 -> 9.1 | 9.1 -> 8.8 | 1.0 -> 1.4 | 13.7 -> 15.8 | 6.1 -> 6.2 | 64.6 -> 61.8 |
+  | Tiles | 10.8 -> 11.0 | 10.1 -> 11.4 | 10.3 -> 11.8 | 0.9 -> 1.4 | 14.1 -> 15.8 | 7.0 -> 7.0 | 78.3 -> 79.4 |
+  | Content | 9.9 -> 9.4 | 7.8 -> 7.8 | 7.3 -> 8.8 | 1.2 -> 1.5 | 14.0 -> 13.6 | 5.1 -> 5.3 | 64.4 -> 61.3 |
+  | 2500 x 1350 | | | | | | | |
+  | Large icons | 42.3 -> 37.4 | 43.5 -> 43.0 | 51.6 -> 49.5 | 1.0 -> 2.0 | 33.3 -> 33.8 | 23.4 -> 23.2 | 145.0 -> 142.0 |
+  | Medium icons | 67.9 -> 63.1 | 66.9 -> 66.2 | 72.8 -> 67.8 | 1.0 -> 2.7 | 66.8 -> 62.3 | 53.4 -> 49.4 | 226.3 -> 226.6 |
+  | List | 73.6 -> 76.5 | 48.5 -> 48.1 | 56.1 -> 51.0 | 1.1 -> 3.4 | 58.0 -> 56.9 | 45.6 -> 44.6 | 241.4 -> 242.6 |
+  | Details | 14.5 -> 13.4 | 13.7 -> 13.1 | 13.7 -> 13.1 | 0.9 -> 1.4 | 16.5 -> 18.0 | 9.2 -> 8.5 | 82.4 -> 80.1 |
 
-  Times vary by some ms between runs. Changing to Large icons at 2500 x 1350:
-  132.6 -> 136.1 ms. Content and, at 1300 x 850, Medium icons: a wheel step
-  within 2 ms.
+  18 samples for wheel and hover, 6 for the rest. That is few: differences of
+  up to 10 ms came and went between runs. What looked slower by 4 ms or more was
+  timed again with 30 to 60 samples; the table has those figures. Nothing in it
+  is slower by more than 3 ms. Hover always is, by 0.3 to 2.3 ms. "Wheel, none"
+  comes first in each run, so some of its times include loading icons.
+- Changing to List with all selected painted twice, 10.8 ms more at 2500 x 1350:
+  old boxes behind the scroll bar that came with List counted as left over. They
+  no longer do.
 - The view is not asked how many items are selected (`ItemCount`): with every
   third of 10,000 selected, the first answer after scrolling took 9 ms, in each
   paint. `accSelection` tells it in microseconds.
@@ -146,10 +156,34 @@ the accessibility tree and screenshots of a running Explorer window.
   Ctrl+Shift+click adds the range (seen in the hosted view).
 - Windows' own check boxes: in Oxide up to 0.2.0 the "Show" entry was forgotten
   on leaving the folder, and the switch in Settings showed none. Both flags are
-  cleared on every navigation, so Explorer's option could show them in an open
-  view until then at most. That is from the code; the option was not changed.
+  cleared on every navigation, and again after a refresh and an announced change
+  of settings, as the view then reads Explorer's option anew. Tested with the
+  option on in a private registry hive for the test process: before, each of
+  these brought Windows' own boxes back until the next navigation.
 - Once a drag ends, Windows highlights the item under the mouse before it moves
-  again; the release tells `boxes.rs` the place, so the empty box comes with it.
+  again; the release tells `boxes/mod.rs` the place, so the empty box comes with it.
+- Middle click: the view itself opens a folder in place when the middle button
+  goes down, also in commit 9f11d88. Oxide opened a tab besides, after a made-up
+  left click, which on a box only toggled it. Now Oxide keeps the press from the
+  view, selects the item under the mouse through its accessible object and opens
+  only that folder, wherever on the item the click lands.
+- Two quick clicks that start on a box both belong to the box. Before, the
+  second went to Windows: the other checked items were lost, and with
+  single-click opening the item opened.
+- A click on the name of a selected item starts renaming after the double-click
+  time, and a click on a box in between did not stop that, as Windows never saw
+  it. Passing Windows a Ctrl+click on the item does stop it.
+- Languages written from right to left: the `SHELLDLL_DefView` is mirrored but the
+  `DirectUIHWND` in it is not, so Windows mirrors the items' places itself.
+  Boxes stood in wrong places in Details; they are mirrored now. Seen with
+  `SetProcessDefaultLayout` only, not with Windows in such a language.
+- Touch and pen: the view takes the `WM_POINTER` messages itself and makes no mouse
+  messages of them, so the boxes do not see a tap. Injecting touch fails on the
+  invisible desktop, and made-up pointers did nothing even on an item's name.
+  What a tap on a box does is therefore unknown.
+- High contrast: nothing in Oxide uses the system's high contrast colours, the
+  boxes included. By calculation, the outline of an empty box has a contrast of
+  3.2:1 on black and 2:1 on white. Not looked at in such a theme.
 
 ### The check of highlights and check boxes before release
 
@@ -178,8 +212,19 @@ items with the state of every item.
 - Not checked: a real second display scale or moving between two, a real mouse,
   pen or finger, a screen reader (the UI Automation tree is the same with and
   without boxes), Windows in light mode with its own colours, high contrast,
-  languages written from right to left (they get no boxes), dropping what was
-  dragged out of the list (the drag starts and can be given up).
+  Windows in a language written from right to left (simulated only), dropping what
+  was dragged out of the list (the drag starts and can be given up).
+- Again after the fixes that the reviews of this work led to, on the last build:
+  53,933 frames, 1,261,704 boxes; 9,807 clicks on and around boxes, none wrong;
+  every view changed to every other one, 896 frames, none wrong. The checker
+  flagged 9 of the frames. In the pictures it kept, 8 are of the hover highlight, which
+  a posted wheel message brings out without a mouse move, and not of a selection;
+  1 shows a strip of old pixels where the window had just become narrower.
+- Just before the last change (which boxes are painted again): the edge cases
+  above; 1,176 checks of middle clicks on boxes, icons and names in the eight views,
+  with double and single-click opening; 1,424 of two quick clicks on and beside
+  boxes; 72 that "Open file location" selects that item alone, its box checked and
+  in sight. Part of these ran once more after it. No real mouse in any of them.
 
 ## Known differences from Explorer
 
@@ -195,6 +240,7 @@ items with the state of every item.
 - The list does not slide on Page Up, Page Down and when a group folds.
 - During a drag-selection the check boxes are not tinted.
 - Resting the mouse on a check box selects nothing with single-click opening.
+- The check boxes keep their colours in a high contrast theme.
 - When another program deletes a file, the open folder loses its selection. The
   hosted view does this without the check boxes too; Explorer was not compared.
 

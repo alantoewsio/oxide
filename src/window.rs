@@ -237,7 +237,7 @@ pub struct App {
     /// The navigation pane may still highlight the previous folder.
     tree_stale: Cell<bool>,
     /// `tab::hides`, as the folder views were last filled by.
-    hides: Cell<(bool, bool)>,
+    hides: Cell<crate::tab::Hides>,
     closing: Cell<bool>,
     /// The tab that was in front before the update tab.
     before_update: Cell<u32>,
@@ -1848,20 +1848,17 @@ impl App {
                     self.travel(if m.wParam.0 >> 16 == 1 { -1 } else { 1 });
                     return true;
                 }
-                // Middle click on a folder opens it in a background tab. The
-                // view only knows about selection, so select it first.
+                // Middle click on a folder opens it in a background tab. The view must
+                // not see the press: it would open the folder in this tab at once. It
+                // only knows about selection, so select first what is under the mouse.
+                WM_MBUTTONDOWN | WM_MBUTTONDBLCLK if class == "DirectUIHWND" && self.in_view(m.hwnd) => return true,
                 WM_MBUTTONUP if class == "DirectUIHWND" && self.in_view(m.hwnd) => {
-                    let mk = WPARAM(1);
-                    SendMessageW(m.hwnd, WM_LBUTTONDOWN, Some(mk), Some(m.lParam));
-                    SendMessageW(m.hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(m.lParam));
-                    if let Some(t) = self.current() {
-                        for i in t.selected(8) {
-                            if context::is_folder(&i)
-                                && let Some(p) = Pidl::of(&i)
-                            {
-                                self.open_tab(p, false);
-                            }
-                        }
+                    if crate::boxes::select_only(m.hwnd, m.lParam)
+                        && let Some(i) = self.current().and_then(|t| t.selected(1).pop())
+                        && context::is_folder(&i)
+                        && let Some(p) = Pidl::of(&i)
+                    {
+                        self.open_tab(p, false);
                     }
                     return true;
                 }
@@ -2855,7 +2852,8 @@ pub fn elements() -> Vec<uia::El> {
         .collect()
 }
 
-/// Sits in front of the hosted file view to replace its context menu.
+/// Sits in front of the hosted file view to replace its context menu, and to keep its
+/// options Oxide's.
 unsafe extern "system" fn view_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, _: usize, id: usize) -> LRESULT {
     unsafe {
         if m == WM_CONTEXTMENU
@@ -2869,7 +2867,15 @@ unsafe extern "system" fn view_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, _: us
         if m == WM_NCDESTROY {
             let _ = RemoveWindowSubclass(h, Some(view_proc), 1);
         }
-        DefSubclassProc(h, m, w, l)
+        let r = DefSubclassProc(h, m, w, l);
+        // After a refresh and an announced change of settings the view goes by Explorer's
+        // own options again, such as Windows' check boxes.
+        if (m == WM_SETTINGCHANGE || m == WM_COMMAND && w.0 & 0xffff == cmd::REFRESH)
+            && let Some(t) = app().and_then(|a| a.tab(id as u32))
+        {
+            t.apply_flags();
+        }
+        r
     }
 }
 

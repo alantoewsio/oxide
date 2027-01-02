@@ -34,10 +34,21 @@ drop and file operations are Windows components. Oxide itself supplies the
 window, tabs, address bar, search, command bar, right-click menus, keyboard
 handling, session handling and crash recovery.
 
+It also adds check boxes to the file list. Every item has one. It shows while
+the mouse is over the item and, checked, while the item is selected: in
+Details and List in the place of the icon (there the mouse must be over the
+icon), in the other views in the item's top left corner. A click on it adds
+just that item to the selection or takes it out, and never opens it. Windows'
+list can't show such boxes, so Oxide paints them into its picture and takes
+the clicks on them; all other clicks are Windows' own, except that a middle
+click opens the folder under the mouse in a tab behind.
+
 | File | Purpose |
 | --- | --- |
 | `window.rs` | Window, tabs, navigation and command bars, keyboard, mouse |
 | `tab.rs` | One hosted file view and its history |
+| `boxes/mod.rs`, `pixels.rs` | The check boxes in the file view: where they are, painting them in, clicks on them; their pixels |
+| `selection.rs` | The rules of selecting, without any Windows in them |
 | `context.rs` | Right-click menus and the commands behind them |
 | `ext.rs` | Menu entries from other apps, each queried on its own thread |
 | `menu.rs`, `gfx.rs`, `theme.rs` | Menu windows, Direct2D painting, colours |
