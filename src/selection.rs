@@ -23,7 +23,8 @@ pub enum CheckBox {
 }
 
 /// The selected items. `K` names an item and must stay the same when the list
-/// is sorted or changes, so a position in the list won't do.
+/// is sorted or changes, so a position in the list won't do; unless the selection is
+/// made anew for each paint and click, as in boxes, and no item moves during one.
 pub struct Selection<K> {
     items: HashSet<K>,
     /// Where a range selected with Shift starts.
