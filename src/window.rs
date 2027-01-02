@@ -2950,8 +2950,9 @@ unsafe fn handle(a: &'static App, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Opti
             WM_SETFOCUS => {
                 a.focus_soon();
             }
-            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
                 a.theme_changed();
+                crate::boxes::recolour();
                 return None;
             }
             WM_MOUSEMOVE => {

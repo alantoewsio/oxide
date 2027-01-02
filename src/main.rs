@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assoc;
+mod boxes;
 mod context;
 mod dnd;
 mod doc;
@@ -13,9 +14,6 @@ mod leave;
 mod menu;
 mod prefs;
 mod search;
-// Not used until #19, which takes this line out. The compiler asks for that too,
-// once all of it is used.
-#[cfg_attr(not(test), expect(dead_code))]
 mod selection;
 mod session;
 mod settings;

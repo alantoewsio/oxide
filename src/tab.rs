@@ -651,6 +651,7 @@ impl IExplorerBrowserEvents_Impl for Host_Impl {
             && let Ok(h) = unsafe { v.GetWindow() }
         {
             self.app.view_created(self.id, h);
+            crate::boxes::attach(v, h);
         }
         Ok(())
     }

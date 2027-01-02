@@ -83,6 +83,45 @@ the accessibility tree and screenshots of a running Explorer window.
   Windows was in dark mode; light mode was simulated with a private registry
   hive for the test process only. Explorer in light mode was not compared.
 
+### Check boxes painted into the hosted file view (Details and List)
+
+- `IFolderView::GetItemPosition` does not say where items are (`E_NOTIMPL`). The
+  `DirectUIHWND` puts pixels on its window only in `WM_PAINT`, with one copy from
+  memory. So `boxes.rs` takes that message, has the view draw into memory
+  (`WM_PRINTCLIENT`), adds the boxes and copies once: no frame lacks them.
+- Where items are comes from the view's accessible objects, found by role, as
+  group headings can be selected too. The object from `WM_GETOBJECT` itself:
+  `AccessibleObjectFromWindow` wraps it, at 90 us an item. An item's state takes
+  4 to 6 us, all else less than 1, and `accSelection` lists the selected ones
+  in a sixth of the time; its objects are others, with equal places. Both
+  ways agreed on the selection for 580,000 items read, and for 86,000 no hidden
+  one got a box below the column headers. In folded groups items keep old
+  places, so with groups each is asked for its state.
+- The icon is at the left of a Details row whatever the first column is; its
+  place is found from the first text. Windows' row colour just left of the icon
+  covers it, as it is clear of the box for renaming.
+- During a drag-selection its outline goes on over the boxes; the boxes do not
+  get its tint. Windows slides the list on Page Up, Page Down and when a group
+  folds; that is lost, the last picture comes at once.
+- Without places, memory or a drawing, Windows paints the view itself. Each was
+  forced to fail: the window then equals one without boxes, pixel for pixel.
+- Nothing selected and no mouse: items are not asked. Median repaint, 10,000
+  items all selected, without and with boxes: Details 3.2 and 3.7 ms, List 6.9
+  and 8.3 ms (1300 x 850); List at 2500 x 1350, 580 items in view, 23 and 29 ms.
+- A box under a resting mouse was missing once in the prototype. Likely cause:
+  the view moves items while it draws, so the box belongs outside the painted
+  part. That is painted again now (`left_wrong`); the fault did not come back
+  with or without it, so this is not proven.
+- Shift+click with nothing clicked before selects from the first item, and
+  Ctrl+Shift+click adds the range (seen in the hosted view).
+- Windows' own check boxes: in Oxide up to 0.2.0 the "Show" entry was forgotten
+  on leaving the folder, and the switch in Settings showed none. Both flags are
+  cleared on every navigation, so Explorer's option could show them in an open
+  view until then at most. That is from the code; the option was not changed.
+- Not checked: a display scale other than 100% (only simulated: box size and
+  place), a real mouse, pen or finger (messages were posted), a screen reader
+  (the UI Automation tree is the same with and without boxes).
+
 ## Known differences from Explorer
 
 - Right-clicking in the navigation pane shows the classic menu.
