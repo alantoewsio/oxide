@@ -1,4 +1,5 @@
-//! Check boxes on the items of the hosted file view, in the place of their icons.
+//! Check boxes on the items of the hosted file view: in the place of their icons in
+//! Details and List, in their top left corners in the other views.
 //! Windows' view can't show such boxes, so they are painted into its own picture:
 //! the window that draws the items (`DirectUIHWND`) draws into memory, its
 //! accessible objects say where the items are, and the picture goes to the window
@@ -7,7 +8,7 @@ use crate::gfx::{C, R};
 use crate::selection::{CheckBox, Click, Selection};
 use crate::window::app;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Win32::Foundation::*;
@@ -34,17 +35,25 @@ struct Spot {
     icon: bool,
 }
 
-/// Does this view show check boxes?
-fn has_boxes(view: FOLDERVIEWMODE) -> bool {
+/// Is the check box in the place of the icon?
+fn on_icon(view: FOLDERVIEWMODE) -> bool {
     matches!(view, FVM_DETAILS | FVM_LIST)
 }
-/// The check box of the item at `item`. Its first text starts at `text`; `icon` is
-/// the size of a small icon.
+/// The check box of the item at `item`, if the view is one that has them. Its first text
+/// starts at `text`, which only matters where the box is on the icon; `icon` is the size
+/// of a small icon.
 fn spot(view: FOLDERVIEWMODE, item: RECT, text: i32, icon: i32) -> Option<Spot> {
     let gap = match view {
         // A third of the room that the icon leaves is right of it, at any display scale.
         FVM_DETAILS => (text - item.left - icon) / 3,
         FVM_LIST => 0,
+        FVM_ICON | FVM_SMALLICON | FVM_THUMBNAIL | FVM_TILE | FVM_THUMBSTRIP | FVM_CONTENT => {
+            // Clear of the item's outline, and hiding little of the icon. An item as low as
+            // in Small icons has it at the height of its icon.
+            let (inset, high) = (icon * 3 / 16, item.bottom - item.top);
+            let (left, top) = (item.left + inset, item.top + if high < 2 * icon { (high - icon) / 2 } else { inset });
+            return Some(Spot { at: RECT { left, top, right: left + icon, bottom: top + icon }, hover: item, icon: false });
+        }
         _ => return None,
     };
     let (right, top) = (text - gap, item.top + (item.bottom - item.top - icon) / 2);
@@ -102,8 +111,7 @@ fn behind(px: &[u32], n: usize, line: u32) -> Option<Vec<(u32, bool)>> {
 }
 
 /// Memory to draw in. Like the screen's (`new`), as Windows' view draws large icons
-/// 40% slower into the other kind; or with its pixels at hand (`pixels`), where a
-/// List full of boxes is drawn quicker than with GDI.
+/// 40% slower into the other kind; or with its pixels at hand (`pixels`).
 struct Pic {
     dc: HDC,
     bmp: HBITMAP,
@@ -162,9 +170,11 @@ struct Shared {
     accent: Cell<Option<(C, C)>>,
     /// The boxes drawn so far: size, checked, colours.
     sprites: RefCell<Vec<(i32, bool, Look, Rc<[u32]>)>>,
-    /// What the views draw into, one at a time, and where the boxes are added.
+    /// What the views draw into, one at a time.
     pic: RefCell<Option<Pic>>,
-    pixels: RefCell<Option<Pic>>,
+    /// The columns that the boxes stand in, side by side, while the boxes are added. To
+    /// copy these there and back takes far less time than to copy the whole picture once.
+    columns: RefCell<Option<Pic>>,
 }
 thread_local! { static SHARED: Shared = Shared::default(); }
 
@@ -267,26 +277,30 @@ fn listed(e: IEnumVARIANT) -> Vec<IAccessible> {
     let mut all = vec![];
     unsafe {
         let _ = e.Reset();
-        loop {
-            let mut v = vec![VARIANT::default(); 64];
-            let mut n = 0;
-            let _ = e.Next(&mut v, &mut n);
-            all.extend(v[..n as usize].iter().filter_map(|v| IDispatch::try_from(v).ok()?.cast::<IAccessible>().ok()));
-            if (n as usize) < v.len() {
-                return all;
-            }
-        }
     }
+    while next(&e, 64, &mut all) {}
+    all
 }
-/// Where the selected items are: the objects of this list are not the same as those
-/// of the children, so their places tell which they are.
-fn selection(root: &IAccessible, origin: POINT) -> Option<HashSet<(i32, i32)>> {
+/// Adds the next `n` objects to `all`. False if there were not that many.
+fn next(e: &IEnumVARIANT, n: usize, all: &mut Vec<IAccessible>) -> bool {
+    let mut v = vec![VARIANT::default(); n];
+    let mut got = 0;
+    let _ = unsafe { e.Next(&mut v, &mut got) };
+    all.extend(v[..got as usize].iter().filter_map(|v| IDispatch::try_from(v).ok()?.cast::<IAccessible>().ok()));
+    got as usize == n
+}
+/// The selected items and group headings that the view has objects for; it has them for
+/// those in sight. None if it does not say. Asking each item whether it is selected would
+/// take longer than all else together.
+fn selection(root: &IAccessible) -> Option<Vec<IAccessible>> {
     let v = unsafe { root.accSelection() }.ok()?;
-    let all = match IDispatch::try_from(&v) {
-        Ok(one) => vec![one.cast().ok()?],
-        Err(_) => listed(IUnknown::try_from(&v).ok()?.cast().ok()?),
-    };
-    Some(all.iter().filter_map(|a| place(a, origin)).map(|r| (r.left, r.top)).collect())
+    if v.is_empty() {
+        return Some(vec![]);
+    }
+    match IDispatch::try_from(&v) {
+        Ok(one) => Some(vec![one.cast().ok()?]),
+        Err(_) => Some(listed(IUnknown::try_from(&v).ok()?.cast().ok()?)),
+    }
 }
 /// The view's own object. AccessibleObjectFromWindow would wrap it and all below
 /// it in others, which costs 90 us for each item at each paint.
@@ -299,38 +313,31 @@ fn root_of(h: HWND) -> Option<IAccessible> {
     }
 }
 
+/// A view as it is at this moment, and its accessible objects to ask about the rest.
+struct Now {
+    root: IAccessible,
+    view: FOLDERVIEWMODE,
+    dpi: u32,
+    /// The size of a small icon.
+    icon: i32,
+    /// Where the window is on the screen, as the objects count from there.
+    origin: POINT,
+    /// From the left edge of an item to its first text, once known.
+    text: Cell<Option<i32>>,
+}
 struct Item {
     acc: IAccessible,
     spot: Spot,
+    /// Its name in the selection rules. Windows hands out several objects for one
+    /// item, but no two items in sight are at one place. Good until the view changes.
+    key: (i32, i32),
 }
-impl Item {
-    /// Its name in the selection rules: it stays the same while the object lives.
-    fn key(&self) -> usize {
-        self.acc.as_raw() as usize
-    }
-}
+/// The boxes to show.
 #[derive(Default)]
 struct Seen {
-    items: Vec<Item>,
-    rules: Selection<usize>,
+    boxes: Vec<(Spot, CheckBox)>,
     /// Where items start to show, below the column headers.
     top: i32,
-    /// Kept until the next reading: Windows answers slower once all are let go.
-    _others: Vec<IAccessible>,
-}
-impl Seen {
-    /// The item whose box the mouse brings out.
-    fn hovered(&self, mouse: Option<POINT>) -> Option<&Item> {
-        let p = mouse.filter(|p| p.y >= self.top)?;
-        self.items.iter().find(|i| has(&i.spot.hover, p) && is_shown(state(&i.acc)))
-    }
-    /// The boxes to show, inside `area`.
-    fn boxes(&self, mouse: Option<POINT>, area: RECT) -> Vec<(Spot, CheckBox)> {
-        let hot = self.hovered(mouse).map(Item::key);
-        let area = RECT { top: area.top.max(self.top), ..area };
-        let all = self.items.iter().map(|i| (i.spot, self.rules.check_box(&i.key(), hot == Some(i.key()))));
-        all.filter(|(s, c)| *c != CheckBox::Hidden && cut(s.at, area).is_some()).collect()
-    }
 }
 
 /// The check boxes of one view.
@@ -338,17 +345,17 @@ struct Boxes {
     h: HWND,
     view: IFolderView2,
     root: RefCell<Option<IAccessible>>,
-    /// As of the last paint; None if that did not need to know.
-    seen: RefCell<Option<Seen>>,
+    /// The objects of the last paint. Windows answers slower once all are let go.
+    kept: RefCell<Vec<IAccessible>>,
     /// The boxes on the window.
     shown: RefCell<Vec<(RECT, CheckBox)>>,
+    /// The empty one among them.
+    empty: Cell<Option<Spot>>,
     /// Where the mouse is, unless it is elsewhere or has a button down.
     mouse: Cell<Option<POINT>>,
     /// A box was pressed; all up to the release is about it.
     held: Cell<bool>,
-    /// From the left edge of an item to its first text, for a view and display scale:
-    /// the same for all items. An item being renamed lacks that text, and then gives
-    /// more, so the least seen is right.
+    /// `text_from`, for a view and display scale.
     text: Cell<Option<(FOLDERVIEWMODE, u32, i32)>>,
     /// The mouse moves with a button down: its outline may cross the boxes.
     dragging: Cell<bool>,
@@ -362,7 +369,7 @@ pub fn attach(view: &IShellView, h: HWND) {
         if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYOUTRTL.0 != 0 {
             return;
         }
-        let b = Boxes { h, view, root: RefCell::new(None), seen: RefCell::new(None), shown: RefCell::new(vec![]), mouse: Cell::new(None), held: Cell::new(false), text: Cell::new(None), dragging: Cell::new(false) };
+        let b = Boxes { h, view, root: RefCell::new(None), kept: RefCell::new(vec![]), shown: RefCell::new(vec![]), empty: Cell::new(None), mouse: Cell::new(None), held: Cell::new(false), text: Cell::new(None), dragging: Cell::new(false) };
         let b = Rc::into_raw(Rc::new(b));
         if SetWindowSubclass(h, Some(proc), 1, b as usize).as_bool() {
             SHARED.with(|s| s.lists.borrow_mut().push(h));
@@ -394,8 +401,8 @@ impl Boxes {
                     if self.mode().is_some() {
                         return self.paint();
                     }
-                    *self.seen.borrow_mut() = None;
                     self.shown.borrow_mut().clear();
+                    self.empty.set(None);
                     let r = DefSubclassProc(self.h, m, w, l);
                     // The view changed while it painted.
                     if self.mode().is_some() {
@@ -434,77 +441,101 @@ impl Boxes {
             let _ = InvalidateRect(Some(self.h), r.map(|r| r as *const RECT), false);
         }
     }
-    /// How the view shows its items, if with check boxes. It must be asked in the
-    /// same paint: told from outside, one paint after a change had a box out of place.
+    /// How the view shows its items. It must be asked in the same paint: told from
+    /// outside, one paint after a change had a box out of place.
     fn mode(&self) -> Option<FOLDERVIEWMODE> {
-        unsafe { self.view.GetCurrentViewMode() }.ok().map(|m| FOLDERVIEWMODE(m as i32)).filter(|m| has_boxes(*m))
+        unsafe { self.view.GetCurrentViewMode() }.ok().map(|m| FOLDERVIEWMODE(m as i32))
     }
 
-    /// Where the items are and which are selected, from the view's own accessible
-    /// objects, in this process and thread. None if they don't say.
-    fn read(&self) -> Option<Seen> {
+    /// None if the view does not tell about its items.
+    fn now(&self) -> Option<Now> {
         let view = self.mode()?;
         let known = self.root.borrow().clone();
         let root = known.or_else(|| root_of(self.h))?;
         *self.root.borrow_mut() = Some(root.clone());
-        let (mut origin, mut area) = ([POINT::default()], RECT::default());
-        let (dpi, selected) = unsafe {
-            let _ = GetClientRect(self.h, &mut area);
+        let mut origin = [POINT::default()];
+        unsafe {
             MapWindowPoints(Some(self.h), None, &mut origin);
-            (GetDpiForWindow(self.h).max(96), self.view.ItemCount(SVGIO_SELECTION).unwrap_or(-1) != 0)
+            let dpi = GetDpiForWindow(self.h).max(96);
+            Some(Now { root, view, dpi, icon: GetSystemMetricsForDpi(SM_CXSMICON, dpi), origin: origin[0], text: Cell::new(None) })
+        }
+    }
+    /// The boxes to show, from the view's own accessible objects, in this process and
+    /// thread. None if they don't say. Only the selected items and the one under the mouse
+    /// are asked: with 580 items in view, that takes half the time of asking all.
+    fn read(&self) -> Option<Seen> {
+        let now = self.now()?;
+        let (mut area, mut first) = (RECT::default(), vec![]);
+        let selected = unsafe {
+            let _ = GetClientRect(self.h, &mut area);
+            self.view.ItemCount(SVGIO_SELECTION).unwrap_or(-1) != 0
         };
-        let icon = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
-        let mut seen = Seen::default();
-        let mut text = None;
-        let mut checked = vec![];
-        let mut queue = children(&root);
-        if queue.is_empty() {
+        let is_headers = |a: &&IAccessible| role(a) == ROLE_SYSTEM_LIST;
+        let e: IEnumVARIANT = now.root.cast().ok()?;
+        unsafe {
+            let _ = e.Reset();
+        }
+        // Scroll bars and column headers come before the items or groups.
+        let mut more = next(&e, 8, &mut first);
+        while more && !first.iter().any(|a| is_headers(&a)) {
+            more = next(&e, 64, &mut first);
+        }
+        if first.is_empty() {
             *self.root.borrow_mut() = None;
             return None;
         }
-        // Grouped items are one level down. By role: headings of groups can be selected too.
-        let groups: Vec<IAccessible> = queue.iter().filter(|a| role(a) == ROLE_SYSTEM_GROUPING).flat_map(children).collect();
-        // Asking each item whether it is selected takes longer than all else, and the list of
-        // the selected ones a sixth of that. Not with groups: a folded one still has its items.
-        let chosen = if selected && groups.is_empty() { selection(&root, origin[0]) } else { None };
-        queue.extend(groups);
-        for a in queue {
-            match role(&a) {
-                ROLE_SYSTEM_LISTITEM => {
-                    let rc = place(&a, origin[0]).filter(|r| cut(*r, area).is_some());
-                    let s = match &chosen {
-                        Some(c) => if rc.is_some_and(|r| c.contains(&(r.left, r.top))) { STATE_SYSTEM_SELECTED } else { 0 },
-                        None => if selected && rc.is_some() { state(&a) } else { 0 },
-                    };
-                    if is_shown(s)
-                        && let Some(rc) = rc
-                        && let Some(t) = text.or_else(|| self.text_from(&a, rc, origin[0], view, dpi))
-                        && let Some(spot) = spot(view, rc, rc.left + t, icon)
-                    {
-                        text = Some(t);
-                        let i = Item { acc: a, spot };
-                        if s & STATE_SYSTEM_SELECTED != 0 {
-                            checked.push(i.key());
-                        }
-                        seen.items.push(i);
-                        continue;
-                    }
-                }
-                // The column headers.
-                ROLE_SYSTEM_LIST => seen.top = place(&a, origin[0]).map_or(seen.top, |r| r.bottom),
-                _ => {}
-            }
-            seen._others.push(a);
-        }
-        seen.rules.replace(checked);
+        let mut seen = Seen { top: first.iter().find(is_headers).and_then(|a| place(a, now.origin)).map_or(0, |r| r.bottom), ..Seen::default() };
+        // A folded group still has its items, at places they once had.
+        let grouped = first.iter().any(|a| role(a) == ROLE_SYSTEM_GROUPING);
+        let chosen = if selected { selection(&now.root)? } else { vec![] };
+        // By role: headings of groups can be selected too.
+        let chosen = chosen.into_iter().filter(|a| role(a) == ROLE_SYSTEM_LISTITEM && (!grouped || is_shown(state(a))));
+        let mut items: Vec<Item> = chosen.filter_map(|a| self.item(&now, a, area)).collect();
+        let mut rules = Selection::default();
+        rules.replace(items.iter().map(|i| i.key));
+        let hot = self.mouse.get().and_then(|p| self.under(&now, p).filter(|i| has(&i.spot.hover, p)));
+        let hot_key = hot.as_ref().map(|i| i.key);
+        items.extend(hot.filter(|i| !rules.items().contains(&i.key)));
+        seen.boxes = items.iter().map(|i| (i.spot, rules.check_box(&i.key, hot_key == Some(i.key)))).collect();
+        first.extend(items.into_iter().map(|i| i.acc));
+        *self.kept.borrow_mut() = first;
         Some(seen)
     }
+    fn item(&self, now: &Now, acc: IAccessible, area: RECT) -> Option<Item> {
+        let rc = place(&acc, now.origin).filter(|r| cut(*r, area).is_some())?;
+        let text = if on_icon(now.view) { self.text_from(now, &acc, rc)? } else { 0 };
+        Some(Item { spot: spot(now.view, rc, rc.left + text, now.icon)?, key: (rc.left, rc.top), acc })
+    }
+    /// The item at `p`, found as Windows finds the one to highlight.
+    fn under(&self, now: &Now, p: POINT) -> Option<Item> {
+        let v = unsafe { now.root.accHitTest(now.origin.x + p.x, now.origin.y + p.y) }.ok()?;
+        let mut a: IAccessible = IDispatch::try_from(&v).ok()?.cast().ok()?;
+        // Or a part of an item.
+        for _ in 0..3 {
+            if role(&a) == ROLE_SYSTEM_LISTITEM {
+                return self.item(now, a, RECT { left: p.x, top: p.y, right: p.x + 1, bottom: p.y + 1 });
+            }
+            a = unsafe { a.accParent() }.ok()?.cast().ok()?;
+        }
+        None
+    }
 
-    fn text_from(&self, a: &IAccessible, rc: RECT, origin: POINT, view: FOLDERVIEWMODE, dpi: u32) -> Option<i32> {
-        let old = self.text.get().filter(|t| (t.0, t.1) == (view, dpi)).map(|t| t.2);
-        let new = children(a).first().and_then(|c| place(c, origin)).map(|r| r.left - rc.left);
-        let t = old.into_iter().chain(new).min()?;
-        self.text.set(Some((view, dpi, t)));
+    /// From the left edge of an item to its first text: the same for all items. One being
+    /// renamed lacks that text, and then gives more, so the least seen is right.
+    fn text_from(&self, now: &Now, a: &IAccessible, rc: RECT) -> Option<i32> {
+        if now.text.get().is_some() {
+            return now.text.get();
+        }
+        let of = |a: &IAccessible, rc: RECT| children(a).first().and_then(|c| place(c, now.origin)).map(|r| r.left - rc.left);
+        let mut least = self.text.get().filter(|t| (t.0, t.1) == (now.view, now.dpi)).map(|t| t.2);
+        if least.is_none() {
+            let (groups, items): (Vec<_>, Vec<_>) = children(&now.root).into_iter().partition(|a| role(a) == ROLE_SYSTEM_GROUPING);
+            let all = groups.iter().flat_map(children).chain(items).filter(|a| role(a) == ROLE_SYSTEM_LISTITEM && is_shown(state(a)));
+            least = all.take(3).filter_map(|a| of(&a, place(&a, now.origin)?)).min();
+        }
+        let t = least.into_iter().chain(of(a, rc)).min()?;
+        self.text.set(Some((now.view, now.dpi, t)));
+        now.text.set(Some(t));
         Some(t)
     }
 
@@ -521,36 +552,27 @@ impl Boxes {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(self.h, &mut ps);
             let up = ps.rcPaint;
-            let old = self.seen.take();
             let mut boxes = vec![];
             let mut done = !dc.is_invalid() && self.draw_view(&pic, up);
             if done {
                 // Nothing selected and no mouse: no boxes, without asking.
                 let seen = if self.mouse.get().is_none() && self.view.ItemCount(SVGIO_SELECTION).is_ok_and(|n| n == 0) { None } else { self.read() };
-                let mut from = pic.dc;
-                let mut with_boxes = None;
-                if let Some(s) = &seen {
-                    boxes = s.boxes(self.mouse.get(), area);
-                    with_boxes = self.add_boxes(&pic, &boxes, RECT { top: up.top.max(s.top), ..up });
-                    if let Some(p) = &with_boxes {
-                        from = p.dc;
-                    }
-                    boxes.iter_mut().for_each(|b| b.0.at.top = b.0.at.top.max(s.top));
+                if let Some(s) = seen {
+                    boxes = s.boxes;
+                    add_boxes(&pic, &boxes, RECT { top: up.top.max(s.top), ..up }, self.dragging.get());
+                    area.top = s.top;
                 }
-                *self.seen.borrow_mut() = seen;
-                done = BitBlt(dc, up.left, up.top, up.right - up.left, up.bottom - up.top, Some(from), up.left, up.top, SRCCOPY).is_ok();
-                if with_boxes.is_some() {
-                    SHARED.with(|s| *s.pixels.borrow_mut() = with_boxes);
-                }
+                done = BitBlt(dc, up.left, up.top, up.right - up.left, up.bottom - up.top, Some(pic.dc), up.left, up.top, SRCCOPY).is_ok();
             }
             let _ = EndPaint(self.h, &ps);
-            drop(old);
             SHARED.with(|s| *s.pic.borrow_mut() = Some(pic));
             if !done {
                 self.shown.borrow_mut().clear();
+                self.empty.set(None);
                 self.repaint(Some(&up));
                 return None;
             }
+            self.empty.set(boxes.iter().find(|b| b.1 == CheckBox::Empty).map(|b| b.0));
             self.catch_up(boxes.into_iter().filter_map(|(s, c)| Some((cut(s.at, area)?, c))).collect(), up);
             Some(LRESULT(0))
         }
@@ -575,26 +597,6 @@ impl Boxes {
             up.right > up.left && up.bottom > up.top && marks.iter().all(|(x, y)| GetPixel(pic.dc, *x, *y) != UNDRAWN)
         }
     }
-    /// The view's picture with the boxes inside `part` added, if there are any.
-    fn add_boxes(&self, pic: &Pic, boxes: &[(Spot, CheckBox)], part: RECT) -> Option<Pic> {
-        let boxes: Vec<_> = boxes.iter().filter(|b| cut(b.0.at, part).is_some()).collect();
-        if boxes.is_empty() {
-            return None;
-        }
-        let look = look()?;
-        let to = SHARED.with(|s| s.pixels.take()).filter(|p| (p.w, p.h) == (pic.w, pic.h)).or_else(|| Pic::pixels(pic.w, pic.h))?;
-        unsafe { BitBlt(to.dc, 0, 0, pic.w, pic.h, Some(pic.dc), 0, 0, SRCCOPY) }.ok()?;
-        let outline = self.dragging.get().then(|| C(unsafe { GetSysColor(COLOR_HIGHLIGHT) }).colorref().0);
-        to.with_pixels(|px| {
-            let mut c = Canvas { px, w: pic.w, clip: part };
-            for (s, state) in boxes {
-                if let Some(px) = sprite(s.at.right - s.at.left, *state == CheckBox::Checked, look) {
-                    c.draw(s, &px, outline);
-                }
-            }
-        });
-        Some(to)
-    }
     /// Notes the boxes now on the window, and paints again where that is not right any more.
     fn catch_up(&self, new: Vec<(RECT, CheckBox)>, up: RECT) {
         let old = self.shown.replace(new);
@@ -602,92 +604,144 @@ impl Boxes {
     }
 
     fn hover(&self, p: Option<POINT>) {
-        let empty = || self.seen.borrow().as_ref().and_then(|s| {
-            let i = s.hovered(self.mouse.get())?;
-            (s.rules.check_box(&i.key(), true) == CheckBox::Empty).then_some(i.spot.at)
-        });
-        let old = empty();
         self.mouse.set(p);
-        if p.is_some() && self.seen.borrow().is_none() {
-            let seen = self.read();
-            *self.seen.borrow_mut() = seen;
+        let old = self.empty.get();
+        if old.zip(p).is_some_and(|(s, p)| has(&s.hover, p)) {
+            return;
         }
-        let new = empty();
-        if old != new {
-            [old, new].iter().flatten().for_each(|r| self.repaint(Some(r)));
-        }
+        let new = p.and_then(|p| self.under(&self.now()?, p).filter(|i| has(&i.spot.hover, p) && state(&i.acc) & STATE_SYSTEM_SELECTED == 0));
+        [old, new.map(|i| i.spot)].iter().flatten().for_each(|s| self.repaint(Some(&s.at)));
     }
-    /// The item whose box is at `p`, with the selection as it is now.
-    fn hit(&self, p: POINT) -> Option<(Seen, IAccessible)> {
-        let seen = self.read().filter(|s| p.y >= s.top)?;
-        let a = seen.items.iter().find(|i| has(&i.spot.at, p) && is_shown(state(&i.acc)))?.acc.clone();
-        Some((seen, a))
+    /// The item whose box is at `p`.
+    fn hit(&self, p: POINT) -> Option<Item> {
+        self.under(&self.now()?, p).filter(|i| has(&i.spot.at, p))
     }
     /// A press of the mouse. True if it was on a box: then Windows must not see it,
     /// as it could open, rename or drag the item.
     fn click(&self, p: POINT) -> bool {
-        let Some((mut seen, a)) = self.hit(p) else { return false };
-        let keys: Vec<usize> = seen.items.iter().map(Item::key).collect();
-        let key = a.as_raw() as usize;
-        let Some(i) = keys.iter().position(|k| *k == key) else { return false };
-        seen.rules.click(&keys, i, Click::CheckBox);
-        let what = if seen.rules.items().contains(&key) { SELFLAG_ADDSELECTION } else { SELFLAG_REMOVESELECTION };
+        let Some(i) = self.hit(p) else { return false };
+        let mut rules = Selection::default();
+        rules.replace((state(&i.acc) & STATE_SYSTEM_SELECTED != 0).then_some(i.key));
+        rules.click(&[i.key], 0, Click::CheckBox);
+        let what = if rules.items().contains(&i.key) { SELFLAG_ADDSELECTION } else { SELFLAG_REMOVESELECTION };
         unsafe {
             let _ = SetFocus(Some(self.h));
             SetCapture(self.h);
             self.held.set(true);
             let me = VARIANT::from(0i32);
-            let _ = a.accSelect(what as i32, &me);
+            let _ = i.acc.accSelect(what as i32, &me);
             // As Ctrl+click does; the keyboard goes on from here.
-            let _ = a.accSelect(SELFLAG_TAKEFOCUS as i32, &me);
+            let _ = i.acc.accSelect(SELFLAG_TAKEFOCUS as i32, &me);
         }
         true
     }
+}
+
+/// Draws those of the boxes that are inside `part` into a view's picture. `dragging`:
+/// the outline of a drag-selection may cross them.
+fn add_boxes(pic: &Pic, boxes: &[(Spot, CheckBox)], part: RECT, dragging: bool) -> Option<()> {
+    let mut all: BTreeMap<i32, Vec<(&Spot, CheckBox, RECT)>> = BTreeMap::new();
+    for (s, c) in boxes {
+        if let Some(clip) = cut(s.at, part) {
+            all.entry(s.at.left).or_default().push((s, *c, clip));
+        }
+    }
+    // One pixel more on each side, as what goes behind a box comes from there.
+    let wide = boxes.iter().map(|(s, _)| s.at.right - s.at.left).max()? + 2;
+    if all.is_empty() {
+        return None;
+    }
+    let look = look()?;
+    let w = wide * all.len() as i32;
+    let to = SHARED.with(|s| s.columns.take()).filter(|p| p.w >= w && p.h == pic.h).or_else(|| Pic::pixels(w, pic.h))?;
+    let outline = dragging.then(|| C(unsafe { GetSysColor(COLOR_HIGHLIGHT) }).colorref().0);
+    // The left edge of each column, there and here, and the height it is needed for.
+    let columns: Vec<_> = all.iter().enumerate().map(|(i, (left, boxes))| {
+        let (top, bottom) = boxes.iter().fold((pic.h, 0), |(t, b), x| (t.min(x.0.at.top - 1), b.max(x.0.at.bottom + 1)));
+        (left - 1, wide * i as i32, top.max(0), bottom.min(pic.h))
+    }).collect();
+    for (there, here, top, bottom) in &columns {
+        let _ = unsafe { BitBlt(to.dc, *here, *top, wide, bottom - top, Some(pic.dc), *there, *top, SRCCOPY) };
+    }
+    to.with_pixels(|px| {
+        for ((there, here, ..), boxes) in columns.iter().zip(all.values()) {
+            for (s, state, clip) in boxes {
+                let n = s.at.right - s.at.left;
+                // An empty box could not be seen on every picture, so it gets the item's background.
+                // A checked one has the shape for that.
+                let square = if s.icon || *state == CheckBox::Checked { None } else { sprite(n, true, look) };
+                if let Some(sprite) = sprite(n, *state == CheckBox::Checked, look) {
+                    Canvas { px, w: to.w, left: there - here, there: RECT { left: 0, top: 0, right: pic.w, bottom: pic.h }, clip: *clip }.draw(s, &sprite, square.as_deref(), outline);
+                }
+            }
+        }
+    });
+    for (there, here, top, bottom) in &columns {
+        let (left, right) = ((there + 1).max(part.left), (there + wide - 1).min(part.right));
+        let (top, bottom) = (*top.max(&part.top), *bottom.min(&part.bottom));
+        let _ = unsafe { BitBlt(pic.dc, left, top, right - left, bottom - top, Some(to.dc), here + left - there, top, SRCCOPY) };
+    }
+    SHARED.with(|s| *s.columns.borrow_mut() = Some(to));
+    Some(())
 }
 
 fn role(a: &IAccessible) -> u32 {
     number(unsafe { a.get_accRole(&VARIANT::from(0i32)) })
 }
 
-/// The part of a picture `w` pixels wide that is being drawn.
+/// Pixels of a view's picture in rows of `w`, which start with the one at `left`.
 struct Canvas<'a> {
     px: &'a mut [u32],
     w: i32,
+    left: i32,
+    /// Where the picture has pixels: the rows can stick out at the sides.
+    there: RECT,
     /// Nothing outside is changed.
     clip: RECT,
 }
 impl Canvas<'_> {
-    fn at(&self, x: i32, y: i32) -> u32 {
-        self.px[(y * self.w + x) as usize]
+    fn index(&self, x: i32, y: i32) -> usize {
+        (y * self.w + x - self.left) as usize
     }
-    /// Draws a box, `sprite` being its premultiplied pixels. `outline` is the colour of
-    /// the outline of a drag-selection, if there is one; that goes on over the box.
-    fn draw(&mut self, s: &Spot, sprite: &[u32], outline: Option<u32>) {
+    fn at(&self, x: i32, y: i32) -> u32 {
+        self.px[self.index(x, y)]
+    }
+    /// Draws a box, `sprite` being its premultiplied pixels. The item's background goes
+    /// behind it: everywhere if the box takes the icon's place, else where `square` is solid.
+    /// `outline` is the colour of the outline of a drag-selection, if there is one; that
+    /// goes on over the box.
+    fn draw(&mut self, s: &Spot, sprite: &[u32], square: Option<&[u32]>, outline: Option<u32>) {
         let (b, n) = (s.at, s.at.right - s.at.left);
-        let all = RECT { left: 0, top: 0, right: self.w, bottom: self.px.len() as i32 / self.w };
-        let Some(c) = cut(b, self.clip).and_then(|c| cut(c, all)) else { return };
+        let Some(c) = cut(b, self.clip) else { return };
         let around = RECT { left: b.left - 1, top: b.top - 1, right: b.right + 1, bottom: b.bottom + 1 };
-        let crossed = outline.filter(|_| s.icon && cut(around, all) == Some(around)).and_then(|line| {
+        let crossed = outline.filter(|_| cut(around, self.there) == Some(around)).and_then(|line| {
             let px: Vec<u32> = (around.top..around.bottom).flat_map(|y| (around.left..around.right).map(move |x| (x, y))).map(|(x, y)| self.at(x, y)).collect();
             behind(&px, n as usize, line)
         });
-        // Just left of the icon is plain background, also where the name has a text box
+        // Just left of the box is plain background, also where the name has a text box
         // to rename it in; unless the list is scrolled to the side.
-        let beside = if b.left > 0 { b.left - 1 } else { b.right.min(self.w - 1) };
+        let beside = if b.left > self.there.left { b.left - 1 } else { b.right.min(self.there.right - 1) };
         for y in c.top..c.bottom {
             let plain = self.at(beside, y);
             for x in c.left..c.right {
                 let i = ((y - b.top) * n + x - b.left) as usize;
-                let to = &mut self.px[(y * self.w + x) as usize];
-                let (under, line) = match &crossed {
-                    Some(v) => v[i],
-                    None if s.icon => (plain, false),
-                    None => (*to, false),
+                let at = self.index(x, y);
+                let to = &mut self.px[at];
+                let (under, line) = match (&crossed, square) {
+                    (Some(v), _) if s.icon || v[i].1 => v[i],
+                    (None, _) if s.icon => (plain, false),
+                    (_, Some(q)) => (mix(plain, *to, q[i] >> 24), false),
+                    _ => (*to, false),
                 };
                 *to = if line { under } else { over(sprite[i], under) };
             }
         }
     }
+}
+/// `c` on `under`, `much` of 255 of it.
+fn mix(c: u32, under: u32, much: u32) -> u32 {
+    let part = |s: u32| ((c >> s & 255) * much + 127) / 255 << s;
+    over(much << 24 | part(0) | part(8) | part(16), under)
 }
 /// The premultiplied colour `c` on `under`.
 fn over(c: u32, under: u32) -> u32 {
@@ -721,9 +775,19 @@ mod tests {
         assert_eq!(s.at, rc(18, 30, 42, 54), "where only the icon grew");
     }
     #[test]
-    fn other_views_have_no_boxes() {
-        for v in [FVM_ICON, FVM_SMALLICON, FVM_THUMBNAIL, FVM_TILE, FVM_THUMBSTRIP, FVM_CONTENT] {
-            assert!(!has_boxes(v) && spot(v, rc(0, 0, 100, 100), 20, 16).is_none());
+    fn in_the_other_views_the_box_is_in_the_corner() {
+        let (wide, small) = (rc(655, 31, 926, 307), rc(323, 62, 631, 92));
+        for v in [FVM_ICON, FVM_THUMBNAIL, FVM_TILE, FVM_THUMBSTRIP, FVM_CONTENT] {
+            let s = spot(v, wide, 0, 16).unwrap();
+            assert_eq!((s.at, s.hover, s.icon), (rc(658, 34, 674, 50), wide, false), "{v:?}: brought out from all over the item");
+        }
+        assert_eq!(spot(FVM_SMALLICON, small, 0, 16).unwrap().at, rc(326, 69, 342, 85), "level with the icon and name, left of them");
+        assert_eq!(spot(FVM_TILE, rc(20, 60, 395, 138), 0, 24).unwrap().at, rc(24, 64, 48, 88), "at 150%");
+    }
+    #[test]
+    fn a_view_not_known_has_no_boxes() {
+        for v in [FVM_AUTO, FOLDERVIEWMODE(0), FOLDERVIEWMODE(9)] {
+            assert!(spot(v, rc(0, 0, 100, 100), 20, 16).is_none());
         }
     }
     #[test]
@@ -734,9 +798,12 @@ mod tests {
     }
     /// A picture 6 wide, with one box of 2 x 2 at (2, 1), all in one colour.
     fn drawn(icon: bool, colour: u32, clip: RECT) -> Vec<String> {
+        drawn_on(icon, colour, None, clip)
+    }
+    fn drawn_on(icon: bool, colour: u32, square: Option<&[u32]>, clip: RECT) -> Vec<String> {
         let mut px: Vec<u32> = "abcdefghijklmnopqrstuvwx".bytes().map(u32::from).collect();
         let at = rc(2, 1, 4, 3);
-        Canvas { px: &mut px, w: 6, clip }.draw(&Spot { at, hover: at, icon }, &[colour; 4], None);
+        Canvas { px: &mut px, w: 6, left: 0, there: rc(0, 0, 6, 4), clip }.draw(&Spot { at, hover: at, icon }, &[colour; 4], square, None);
         px.chunks(6).map(|r| r.iter().map(|c| char::from_u32(*c & 255).unwrap()).collect()).collect()
     }
     #[test]
@@ -746,6 +813,12 @@ mod tests {
         assert_eq!(drawn(true, solid, rc(0, 2, 6, 4)), ["abcdef", "ghijkl", "mn##qr", "stuvwx"], "not over the headers");
         assert_eq!(drawn(true, clear, all), ["abcdef", "ghhhkl", "mnnnqr", "stuvwx"], "the icon is gone, the row is not");
         assert_eq!(drawn(false, clear, all), ["abcdef", "ghijkl", "mnopqr", "stuvwx"], "where icons stay, so does what is behind");
+    }
+    #[test]
+    fn an_empty_box_over_a_picture_is_filled_with_what_is_beside_it() {
+        let (clear, all, opaque) = (0, rc(0, 0, 6, 4), 0xff000000);
+        assert_eq!(drawn_on(false, clear, Some(&[opaque; 4]), all), ["abcdef", "ghhhkl", "mnnnqr", "stuvwx"]);
+        assert_eq!(drawn_on(false, clear, Some(&[clear, opaque, opaque, clear]), all), ["abcdef", "ghihkl", "mnnpqr", "stuvwx"], "not outside its round corners");
     }
     #[test]
     fn half_clear_pixels_mix_with_the_background() {

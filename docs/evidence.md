@@ -83,7 +83,7 @@ the accessibility tree and screenshots of a running Explorer window.
   Windows was in dark mode; light mode was simulated with a private registry
   hive for the test process only. Explorer in light mode was not compared.
 
-### Check boxes painted into the hosted file view (Details and List)
+### Check boxes painted into the hosted file view
 
 - `IFolderView::GetItemPosition` does not say where items are (`E_NOTIMPL`). The
   `DirectUIHWND` puts pixels on its window only in `WM_PAINT`, with one copy from
@@ -91,12 +91,20 @@ the accessibility tree and screenshots of a running Explorer window.
   (`WM_PRINTCLIENT`), adds the boxes and copies once: no frame lacks them.
 - Where items are comes from the view's accessible objects, found by role, as
   group headings can be selected too. The object from `WM_GETOBJECT` itself:
-  `AccessibleObjectFromWindow` wraps it, at 90 us an item. An item's state takes
-  4 to 6 us, all else less than 1, and `accSelection` lists the selected ones
-  in a sixth of the time; its objects are others, with equal places. Both
-  ways agreed on the selection for 580,000 items read, and for 86,000 no hidden
-  one got a box below the column headers. In folded groups items keep old
-  places, so with groups each is asked for its state.
+  `AccessibleObjectFromWindow` wraps it, at 90 us an item. Only the selected
+  items (`accSelection`; it has those in sight) and the one under the mouse
+  (`accHitTest`) are asked, not all: listing all took most of the time. In
+  folded groups items keep old places, so with groups each is asked for its
+  state too, 4 to 6 us. Compared with asking every item its place and state at
+  every paint: no difference for 1.1 million items read, in all
+  eight views, both themes, grouped or not.
+- In the six views other than Details and List the box is 3 pixels inside the
+  item's top left corner; in Small icons, where an item is less than two boxes
+  high, at the height of the icon. It hides about an eighth of a square
+  picture in Tiles, less in Medium icons, and nothing in Small icons and Content.
+  An empty one is filled with the item's background, as its outline alone would
+  be lost on a picture. The mouse brings it out from all over the item, just
+  where Windows highlights it.
 - The icon is at the left of a Details row whatever the first column is; its
   place is found from the first text. Windows' row colour just left of the icon
   covers it, as it is clear of the box for renaming.
@@ -105,9 +113,25 @@ the accessibility tree and screenshots of a running Explorer window.
   folds; that is lost, the last picture comes at once.
 - Without places, memory or a drawing, Windows paints the view itself. Each was
   forced to fail: the window then equals one without boxes, pixel for pixel.
-- Nothing selected and no mouse: items are not asked. Median repaint, 10,000
-  items all selected, without and with boxes: Details 3.2 and 3.7 ms, List 6.9
-  and 8.3 ms (1300 x 850); List at 2500 x 1350, 580 items in view, 23 and 29 ms.
+- Nothing selected and no mouse: items are not asked. Median repaint in ms,
+  10,000 items all selected, without -> with boxes; with none selected the
+  difference is within the noise, about 0.5 ms:
+
+  | | 1300 x 850 | 2500 x 1350 |
+  | --- | --- | --- |
+  | Extra large icons | 2.2 -> 2.2 | 6.3 -> 7.0 |
+  | Large icons | 4.3 -> 4.5 | 14.7 -> 16.2 |
+  | Medium icons | 9.0 -> 9.6 | 28.5 -> 31.9 |
+  | Small icons | 3.4 -> 3.6 | 12.2 -> 13.6 |
+  | List | 7.0 -> 7.4 | 24.8 -> 26.6 |
+  | Details | 3.1 -> 3.1 | 5.7 -> 5.8 |
+  | Tiles | 2.5 -> 2.7 | 13.2 -> 14.6 |
+  | Content | 2.3 -> 2.5 | 5.6 -> 5.9 |
+
+  Until #20 the boxes were added in a copy of the whole picture, and List at
+  2500 x 1350, 580 items, took 23 -> 29 ms. Now only the columns that boxes
+  stand in are copied there and back. Times vary with what else the PC does: a
+  second run had +3.0 ms for both List and Medium icons at 2500 x 1350.
 - A box under a resting mouse was missing once in the prototype. Likely cause:
   the view moves items while it draws, so the box belongs outside the painted
   part. That is painted again now (`left_wrong`); the fault did not come back
@@ -119,7 +143,8 @@ the accessibility tree and screenshots of a running Explorer window.
   cleared on every navigation, so Explorer's option could show them in an open
   view until then at most. That is from the code; the option was not changed.
 - Not checked: a display scale other than 100% (only simulated: box size and
-  place), a real mouse, pen or finger (messages were posted), a screen reader
+  place), a list scrolled to the side in the views with the box in the corner,
+  a real mouse, pen or finger (messages were posted), a screen reader
   (the UI Automation tree is the same with and without boxes).
 
 ## Known differences from Explorer
