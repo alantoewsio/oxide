@@ -10,6 +10,8 @@ pub enum Click {
     /// Its check box. Ctrl and Shift make no difference there.
     CheckBox,
     /// Anywhere else on it.
+    /// Windows' view sees to these itself; a file list of Oxide's own would not.
+    #[cfg_attr(not(test), expect(dead_code))]
     Item { ctrl: bool, shift: bool },
 }
 
@@ -61,12 +63,14 @@ impl<K: Clone + Eq + Hash> Selection<K> {
         if !ctrl {
             self.items.clear();
         }
-        if shift && let Some(a) = self.anchor.as_ref().and_then(|a| list.iter().position(|x| x == a)) {
+        // Nothing clicked yet: from the first item, as Windows' list does.
+        let from = self.anchor.as_ref().map_or(Some(0), |a| list.iter().position(|x| x == a));
+        if shift && let Some(a) = from {
             self.items.extend(list[a.min(i)..=a.max(i)].iter().cloned());
             return;
         }
         self.anchor = Some(k.clone());
-        // Without an anchor in the list, Shift selects just the item.
+        // With the anchor gone from the list, Shift selects just the item.
         if shift || !self.items.remove(k) {
             self.items.insert(k.clone());
         }
@@ -133,6 +137,11 @@ mod tests {
         assert_eq!(after(&mut s, &LIST, "a", SHIFT), "a b c", "the anchor stays");
         after(&mut s, &LIST, "e", CTRL);
         assert_eq!(after(&mut s, &LIST, "d", SHIFT), "d e", "Ctrl+click moves the anchor");
+    }
+    #[test]
+    fn shift_starts_at_the_first_item_when_nothing_was_clicked() {
+        assert_eq!(after(&mut with(""), &LIST, "c", SHIFT), "a b c");
+        assert_eq!(after(&mut with("f"), &LIST, "b", CTRL_SHIFT), "a b f");
     }
     #[test]
     fn ctrl_and_shift_add_the_range() {
