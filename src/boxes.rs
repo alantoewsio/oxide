@@ -430,6 +430,13 @@ impl Boxes {
                     self.hover(Some(point(l)));
                     return Some(LRESULT(0));
                 }
+                // After a drag Windows highlights what the mouse is on now, before it moves again.
+                WM_LBUTTONUP | WM_RBUTTONUP if w.0 & (MK_LBUTTON.0 | MK_RBUTTON.0 | MK_MBUTTON.0) as usize == 0 => {
+                    let (p, mut area) = (point(l), RECT::default());
+                    let _ = GetClientRect(self.h, &mut area);
+                    self.dragging.set(false);
+                    self.hover(has(&area, p).then_some(p));
+                }
                 WM_CAPTURECHANGED => self.held.set(false),
                 _ => {}
             }
@@ -452,7 +459,7 @@ impl Boxes {
         let view = self.mode()?;
         let known = self.root.borrow().clone();
         let root = known.or_else(|| root_of(self.h))?;
-        *self.root.borrow_mut() = Some(root.clone());
+        self.root.replace(Some(root.clone()));
         let mut origin = [POINT::default()];
         unsafe {
             MapWindowPoints(Some(self.h), None, &mut origin);
@@ -467,7 +474,7 @@ impl Boxes {
         let seen = self.now().and_then(|now| self.ask(now));
         if seen.is_none() {
             // Perhaps the view has another root object by now.
-            *self.root.borrow_mut() = None;
+            self.root.replace(None);
         }
         seen
     }
@@ -505,7 +512,8 @@ impl Boxes {
         items.extend(hot.filter(|i| !rules.items().contains(&i.key)));
         seen.boxes = items.iter().map(|i| (i.spot, rules.check_box(&i.key, hot_key == Some(i.key)))).collect();
         first.extend(items.into_iter().map(|i| i.acc));
-        *self.kept.borrow_mut() = first;
+        // `replace`: the old ones are let go when no longer borrowed, whatever that sets off.
+        self.kept.replace(first);
         Some(seen)
     }
     fn item(&self, now: &Now, acc: IAccessible, area: RECT) -> Option<Item> {
