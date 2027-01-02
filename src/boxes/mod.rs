@@ -6,7 +6,7 @@
 //! once, with the boxes (docs/evidence.md). Whatever fails, Windows paints as ever.
 mod pixels;
 
-use crate::gfx::{C, R};
+use crate::gfx::{self, C, R};
 use crate::selection::{CheckBox, Click, Selection};
 use crate::window::app;
 use pixels::{Canvas, tick_on};
@@ -81,12 +81,11 @@ struct Pic {
     bits: *mut u32,
 }
 impl Pic {
-    fn with(w: i32, h: i32, make: impl FnOnce(HDC, &mut *mut u32) -> HBITMAP) -> Option<Pic> {
+    fn with(w: i32, h: i32, make: impl FnOnce(HDC) -> (HBITMAP, *mut u32)) -> Option<Pic> {
         unsafe {
             let win = GetDC(None);
             let dc = CreateCompatibleDC(Some(win));
-            let mut bits = std::ptr::null_mut();
-            let bmp = make(win, &mut bits);
+            let (bmp, bits) = make(win);
             ReleaseDC(None, win);
             // Dropped here if a part is missing.
             let p = Pic { dc, bmp, w, h, bits };
@@ -94,12 +93,10 @@ impl Pic {
         }
     }
     fn new(w: i32, h: i32) -> Option<Pic> {
-        Pic::with(w, h, |win, _| unsafe { CreateCompatibleBitmap(win, w, h) })
+        Pic::with(w, h, |win| (unsafe { CreateCompatibleBitmap(win, w, h) }, std::ptr::null_mut()))
     }
     fn pixels(w: i32, h: i32) -> Option<Pic> {
-        let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
-        let bi = BITMAPINFO { bmiHeader: head, ..Default::default() };
-        Pic::with(w, h, |win, bits| unsafe { CreateDIBSection(Some(win), &bi, DIB_RGB_COLORS, bits as *mut _ as _, None, 0) }.unwrap_or_default())
+        Pic::with(w, h, |win| gfx::pixels(win, w, h).unwrap_or_default())
     }
     /// The pixels of a picture made by `pixels`, top row first.
     fn with_pixels<T>(&self, f: impl FnOnce(&mut [u32]) -> T) -> T {

@@ -143,6 +143,14 @@ pub struct Gfx {
     bitmaps: RefCell<HashMap<usize, ID2D1Bitmap>>,
 }
 
+/// A bitmap of 32 bits a pixel, top row first, and its pixels.
+pub fn pixels(dc: HDC, w: i32, h: i32) -> Result<(HBITMAP, *mut u32)> {
+    let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
+    let mut bits = std::ptr::null_mut();
+    let bmp = unsafe { CreateDIBSection(Some(dc), &BITMAPINFO { bmiHeader: head, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0) }?;
+    Ok((bmp, bits as _))
+}
+
 impl Gfx {
     pub fn new() -> Result<Gfx> {
         unsafe {
@@ -218,19 +226,7 @@ impl Gfx {
             return Ok(());
         }
         unsafe {
-            let bi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            let dib = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let (dib, _) = pixels(dc, w, h)?;
             let mem = CreateCompatibleDC(Some(dc));
             let old = SelectObject(mem, dib.into());
             let r = (|| {
