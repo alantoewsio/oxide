@@ -210,8 +210,10 @@ fn cut(a: RECT, b: RECT) -> Option<RECT> {
 }
 /// Boxes that should be `new` but that only changed inside `up`, the rest of the window
 /// being as it was with the `old` ones. Items can move while the view draws, which takes
-/// the box under a resting mouse to a place that is not painted.
-fn left_wrong(old: &[(RECT, CheckBox)], new: &[(RECT, CheckBox)], up: RECT) -> Vec<RECT> {
+/// the box under a resting mouse to a place that is not painted. `area` is what the window
+/// shows: a scroll bar that came with another view may cover old ones.
+fn left_wrong(old: &[(RECT, CheckBox)], new: &[(RECT, CheckBox)], up: RECT, area: RECT) -> Vec<RECT> {
+    let old: Vec<_> = old.iter().filter_map(|(r, c)| Some((cut(*r, area)?, *c))).collect();
     let gone = old.iter().filter(|x| !new.contains(x));
     let come = new.iter().filter(|x| !old.contains(x));
     gone.chain(come).map(|x| x.0).filter(|r| cut(*r, up) != Some(*r)).collect()
@@ -660,7 +662,7 @@ impl Boxes {
             GetClipBox(dc, &mut on_screen);
             ReleaseDC(Some(self.h), dc);
             let area = cut(area, on_screen).unwrap_or_default();
-            self.catch_up(boxes.into_iter().filter_map(|(s, c)| Some((cut(s.at, area)?, c))).collect(), up);
+            self.catch_up(boxes.into_iter().filter_map(|(s, c)| Some((cut(s.at, area)?, c))).collect(), up, area);
             Some(LRESULT(0))
         }
     }
@@ -685,9 +687,9 @@ impl Boxes {
         }
     }
     /// Notes the boxes now on the window, and paints again where that is not right any more.
-    fn catch_up(&self, new: Vec<(RECT, CheckBox)>, up: RECT) {
+    fn catch_up(&self, new: Vec<(RECT, CheckBox)>, up: RECT, area: RECT) {
         let old = self.shown.replace(new);
-        left_wrong(&old, &self.shown.borrow(), up).iter().for_each(|r| self.repaint(Some(r)));
+        left_wrong(&old, &self.shown.borrow(), up, area).iter().for_each(|r| self.repaint(Some(r)));
     }
 
     fn hover(&self, p: Option<POINT>) {
@@ -843,12 +845,14 @@ mod tests {
     fn what_changed_outside_the_painted_part_is_painted_again() {
         let (a, b, c) = (rc(18, 44, 34, 60), rc(18, 72, 34, 88), rc(18, 100, 34, 116));
         let old = [(a, CheckBox::Checked), (b, CheckBox::Empty)];
-        assert_eq!(left_wrong(&old, &old, rc(0, 0, 0, 0)), [], "nothing changed");
+        let all = rc(0, 0, 600, 200);
+        assert_eq!(left_wrong(&old, &old, rc(0, 0, 0, 0), all), [], "nothing changed");
         let new = [(a, CheckBox::Checked), (c, CheckBox::Empty)];
-        assert_eq!(left_wrong(&old, &new, rc(0, 0, 600, 200)), [], "all was painted");
-        assert_eq!(left_wrong(&old, &new, rc(0, 64, 600, 92)), [c], "the old one is gone, the new one missing");
-        assert_eq!(left_wrong(&old, &new, rc(0, 92, 600, 120)), [b], "the old one was left");
-        assert_eq!(left_wrong(&old, &new, rc(0, 92, 600, 110)), [b, c], "the new one is only half there");
-        assert_eq!(left_wrong(&old, &[(a, CheckBox::Checked), (b, CheckBox::Checked)], rc(0, 0, 600, 40)), [b, b], "checked now");
+        assert_eq!(left_wrong(&old, &new, rc(0, 0, 600, 200), all), [], "all was painted");
+        assert_eq!(left_wrong(&old, &new, rc(0, 64, 600, 92), all), [c], "the old one is gone, the new one missing");
+        assert_eq!(left_wrong(&old, &new, rc(0, 92, 600, 120), all), [b], "the old one was left");
+        assert_eq!(left_wrong(&old, &new, rc(0, 92, 600, 110), all), [b, c], "the new one is only half there");
+        assert_eq!(left_wrong(&old, &[(a, CheckBox::Checked), (b, CheckBox::Checked)], rc(0, 0, 600, 40), all), [b, b], "checked now");
+        assert_eq!(left_wrong(&[(a, CheckBox::Checked), (b, CheckBox::Checked)], &[(a, CheckBox::Checked)], rc(0, 0, 600, 64), rc(0, 0, 600, 64)), [], "a scroll bar came over the old one");
     }
 }
